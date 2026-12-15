@@ -1,0 +1,20 @@
+#!/bin/sh
+# NeneOS Advanced Terminal session (root, one boot). Started by
+# nene-rootterm.service when an administrator asked for it.
+LOG_DIR=/var/log/nene/root-terminal
+mkdir -p "$LOG_DIR" && chmod 700 "$LOG_DIR"
+exec >>"$LOG_DIR/session.log" 2>&1
+echo "== Advanced Terminal session $(date '+%F %T'): $(cat /run/nene/root-terminal.json 2>/dev/null)"
+
+xset s off s noblank -dpms 2>/dev/null || true
+xsetroot -solid '#0d0b14' 2>/dev/null || true
+/opt/nene/display
+
+export NO_AT_BRIDGE=1 GDK_BACKEND=x11 NENE_ROOT_TERMINAL=1 HOME=/root
+virt=$(systemd-detect-virt --vm 2>/dev/null || echo none)
+case "$virt" in vmware|oracle|microsoft|parallels) export LIBGL_ALWAYS_SOFTWARE=1 ;; esac
+export NENE_VIRT="$virt"
+while true; do
+    /opt/nene/app/nene_shell
+    sleep 1
+done

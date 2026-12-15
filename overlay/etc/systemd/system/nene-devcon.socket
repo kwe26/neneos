@@ -1,0 +1,12 @@
+[Unit]
+Description=NeneOS Dev Containers (requests from the kiosk user)
+
+[Socket]
+ListenStream=/run/nene-devcon.sock
+Accept=yes
+SocketUser=root
+SocketGroup=webos
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

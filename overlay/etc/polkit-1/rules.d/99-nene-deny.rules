@@ -1,0 +1,39 @@
+// NeneOS: after the 50-nene-*.rules allowances (disks, network, time,
+// Android), the kiosk user is refused anything that would run programs as
+// root or change the system: pkexec, starting/stopping/editing services,
+// formatting or partitioning disks, loop devices, other accounts, packages.
+// Root comes only from Settings › Advanced › Advanced Terminal.
+polkit.addRule(function (action, subject) {
+    if (subject.user != "webos") return polkit.Result.NOT_HANDLED;
+    var id = action.id;
+    var denied = [
+        "org.freedesktop.policykit.exec",
+        "org.freedesktop.systemd1.manage-units",
+        "org.freedesktop.systemd1.manage-unit-files",
+        "org.freedesktop.systemd1.set-environment",
+        "org.freedesktop.systemd1.reload-daemon",
+        "org.freedesktop.systemd1.bypass-dump-ratelimit",
+        "org.freedesktop.login1.set-user-linger",
+        "org.freedesktop.udisks2.loop-setup",
+        "org.freedesktop.udisks2.loop-modify-others",
+        "org.freedesktop.udisks2.modify-device",
+        "org.freedesktop.udisks2.modify-device-system",
+        "org.freedesktop.udisks2.modify-system-configuration",
+        "org.freedesktop.udisks2.open-device",
+        "org.freedesktop.udisks2.open-device-system",
+        "org.freedesktop.udisks2.rescan",
+        "org.freedesktop.udisks2.manage-swapspace"
+    ];
+    if (denied.indexOf(id) >= 0 ||
+        id.indexOf("org.freedesktop.udisks2.format") == 0 ||
+        id.indexOf("org.freedesktop.udisks2.encrypted") == 0 ||
+        id.indexOf("org.freedesktop.accounts.") == 0 ||
+        id.indexOf("org.freedesktop.packagekit.") == 0 ||
+        id.indexOf("org.freedesktop.machine1.") == 0 ||
+        id.indexOf("org.freedesktop.import1.") == 0 ||
+        id.indexOf("org.freedesktop.portable1.") == 0 ||
+        id.indexOf("com.ubuntu.pkexec.") == 0) {
+        return polkit.Result.NO;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

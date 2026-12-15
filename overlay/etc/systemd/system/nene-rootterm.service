@@ -1,0 +1,24 @@
+[Unit]
+Description=NeneOS Advanced Terminal (root terminal, one boot, recorded)
+After=nene-boot-mode.service systemd-user-sessions.service plymouth-quit-wait.service
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+ConditionPathExists=/run/nene/root-terminal.json
+
+[Service]
+User=root
+WorkingDirectory=/root
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+Environment=XDG_SESSION_TYPE=x11 HOME=/root
+ExecStartPre=-/usr/bin/plymouth quit --retain-splash
+ExecStart=/usr/bin/xinit /opt/nene/rootterm-session -- /opt/nene/xserver :0 vt1 -keeptty -nolisten tcp -novtswitch -background none -s 0 -dpms
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=NeneOS Android support (Waydroid container)
+Documentation=file:///opt/nene/android-up
+After=network.target
+# started on demand by the shell (polkit: 50-nene-android.rules)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/nene/android-up
+ExecStop=/usr/bin/systemctl stop waydroid-container.service
+TimeoutStartSec=180

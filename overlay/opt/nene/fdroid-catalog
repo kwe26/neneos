@@ -1,0 +1,111 @@
+#!/usr/bin/python3 -I
+"""fdroid-catalog OUT.json [INDEX.json]
+
+Build the NeneOS Store's Android catalogue from F-Droid's repository index
+(https://f-droid.org/repo/index-v2.json, ~75 MB; downloaded gzipped unless a
+local INDEX.json is given). Keeps the apps whose newest build can run under
+Android Translation Layer here: no native code or x86-64 native code (the
+newest such build, as F-Droid ships one APK per ABI for many apps), plus the
+few with only 32-bit x86 code, flagged. Writes
+a compact JSON list (a few MB) for the Store to load and search.
+"""
+import gzip
+import html
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.request
+
+REPO = 'https://f-droid.org/repo'
+
+
+def loc(m, default=''):
+    """Pick English from a localized map {"en-US": ...}."""
+    if not isinstance(m, dict):
+        return m if m is not None else default
+    for k in ('en-US', 'en', 'en-GB'):
+        if k in m:
+            return m[k]
+    return next(iter(m.values()), default)
+
+
+def plain(s, limit=2000):
+    s = re.sub(r'<br\s*/?>|</p>|</li>', '\n', s or '', flags=re.I)
+    s = re.sub(r'<li[^>]*>', '• ', s, flags=re.I)
+    s = html.unescape(re.sub(r'<[^>]+>', '', s))
+    s = re.sub(r'\n{3,}', '\n\n', s).strip()
+    return s if len(s) <= limit else s[:limit].rsplit(' ', 1)[0] + '…'
+
+
+def load(path):
+    if path:
+        with open(path, 'rb') as f:
+            return json.load(f)
+    req = urllib.request.Request(REPO + '/index-v2.json',
+                                 headers={'Accept-Encoding': 'gzip', 'User-Agent': 'NeneOS-Store'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        raw = gzip.GzipFile(fileobj=r) if r.headers.get('Content-Encoding') == 'gzip' else r
+        return json.load(raw)
+
+
+def main():
+    out = sys.argv[1]
+    index = load(sys.argv[2] if len(sys.argv) > 2 else None)
+    apps = []
+    for pkg, p in index.get('packages', {}).items():
+        md = p.get('metadata', {})
+        versions = [v for v in p.get('versions', {}).values()
+                    if not v.get('releaseChannels')]  # stable builds only
+        if not versions:
+            continue
+        # F-Droid often ships one APK per ABI under the same app (the ARM
+        # build may have the highest versionCode): take the newest build that
+        # runs here, x86-64 or no native code; else a 32-bit x86 one (listed
+        # with a warning); ARM-only apps are left out.
+        def abi_rank(v):
+            n = v.get('manifest', {}).get('nativecode') or []
+            return 2 if not n or 'x86_64' in n else 1 if 'x86' in n else 0
+        best = max(abi_rank(v) for v in versions)
+        if best == 0:
+            continue
+        v = max((v for v in versions if abi_rank(v) == best),
+                key=lambda v: v.get('manifest', {}).get('versionCode', 0))
+        man = v.get('manifest', {})
+        native = man.get('nativecode') or []
+        icon = loc(md.get('icon'), {}) or {}
+        f = v.get('file', {})
+        apps.append({
+            'id': pkg,
+            'name': loc(md.get('name'), pkg) or pkg,
+            'summary': plain(loc(md.get('summary')), 200),
+            'desc': plain(loc(md.get('description'))),
+            'icon': REPO + icon['name'] if icon.get('name') else '',
+            'cats': md.get('categories', []),
+            'updated': md.get('lastUpdated', 0),
+            'license': md.get('license', ''),
+            'web': md.get('webSite', '') or md.get('sourceCode', ''),
+            'author': md.get('authorName', ''),
+            'version': man.get('versionName', ''),
+            'vc': man.get('versionCode', 0),
+            'apk': REPO + f.get('name', ''),
+            'sha256': f.get('sha256', ''),
+            'size': f.get('size', 0),
+            'native': bool(native),
+            'x86_32': best == 1,  # only 32-bit x86 native code: may not work
+            # e.g. Ads, Tracking, NonFreeNet (v2: maps keyed by name)
+            'antiFeatures': sorted(set(v.get('antiFeatures') or {}) | set(md.get('antiFeatures') or {})),
+        })
+    apps.sort(key=lambda a: -a['updated'])
+    data = {'source': REPO, 'timestamp': index.get('repo', {}).get('timestamp', 0), 'apps': apps}
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(out)), suffix='.part')
+    with os.fdopen(fd, 'w') as f:
+        json.dump(data, f, separators=(',', ':'), ensure_ascii=False)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, out)
+    print(f'{len(apps)} apps -> {out}')
+
+
+main()

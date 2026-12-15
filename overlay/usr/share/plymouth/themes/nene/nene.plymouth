@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=NeneOS
+Description=NeneOS boot splash
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/nene
+ScriptFile=/usr/share/plymouth/themes/nene/nene.script

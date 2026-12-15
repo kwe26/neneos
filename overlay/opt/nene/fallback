@@ -1,0 +1,21 @@
+#!/bin/sh
+# Shown on tty1 when the graphical session cannot start at all.
+clear
+cat <<'MSG'
+
+
+                  NeneOS could not start its graphical session.
+
+     The graphics driver for this machine did not come up, so the desktop
+     can't be shown.
+
+     Restart the computer and choose
+         "NeneOS (safe graphics)"
+     in the boot menu. That mode uses the firmware framebuffer, which
+     works on almost every machine and virtual machine.
+
+     Virtual machines: VMware, VirtualBox and QEMU/KVM (virtio-gpu or std VGA)
+     are supported. For VMware, use the default "VMware SVGA" adapter.
+
+MSG
+sleep infinity

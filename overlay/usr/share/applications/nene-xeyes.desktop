@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=XEyes
+Comment=Eyes that follow your pointer
+Exec=xeyes
+StartupWMClass=XEyes
+Categories=Utility;X11;

@@ -1,0 +1,48 @@
+#!/bin/bash
+# atl-run [--background] <package> [uri]: run an installed Android app with
+# Android Translation Layer, as a normal process with its own window. Its X11
+# class is "atl.<package>"; SIGUSR1 to the pid in <data dir>/_run/<package>.pid
+# presses Android's Back (the NeneOS window caption does that).
+#
+# The app owns the D-Bus name <package>, so other apps (microG) can start its
+# services and send it broadcasts (Cloud Messaging); atl-install writes a
+# D-Bus service file that runs "atl-run --background <package>" for that.
+# --background starts it without a window; running atl-run again for an app
+# that is already running shows its window instead of starting a second copy.
+set -eu
+bg=0
+if [ "${1:-}" = --background ]; then bg=1; shift; fi
+pkg=${1:-}
+case "$pkg" in *[!a-zA-Z0-9._]*|'') echo "bad package name" >&2; exit 2 ;; esac
+base=${ANDROID_APP_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/android_translation_layer}
+export ANDROID_APP_DATA_DIR="$base"
+apk="$base/_installed_apks_/$pkg.apk"
+mkdir -p "$base"
+[ -f "$apk" ] || { echo "not installed: $pkg" >&2; exit 1; }
+run="$base/_run"
+mkdir -p "$run"
+
+# already running: show it
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gdbus >/dev/null 2>&1 &&
+   gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+       --method org.freedesktop.DBus.NameHasOwner "$pkg" 2>/dev/null | grep -q true; then
+    [ $bg = 1 ] && exit 0
+    path=/$(printf '%s' "$pkg" | tr . / | tr - _)
+    exec gdbus call --session --dest "$pkg" --object-path "$path" \
+        --method org.freedesktop.Application.Activate '{}' >/dev/null
+fi
+
+echo $$ > "$run/$pkg.pid"
+export ATL_DISABLE_WINDOW_DECORATIONS=1   # the NeneOS frame is the window's caption
+args=(--gapplication-app-id "$pkg")
+if [ -f "$base/_installed_apks_/com.google.android.gms.apk" ]; then
+    # microG's HTTP library needs Android 5 (API 21); ATL reports the app's minSdk
+    args+=(-X "-Datl.sdk_int_min=21")
+fi
+if [ "$pkg" = com.google.android.gms ]; then
+    export ATL_UGLY_ENABLE_WEBVIEW=1   # Google sign-in is a web page
+    export NENE_ATL_KEEP_RUNNING=1     # closing its window hides it: push keeps working
+fi
+[ $bg = 1 ] && export NENE_ATL_HIDDEN=1
+[ $# -ge 2 ] && args+=(--uri "$2")
+exec -a "atl.$pkg" android-translation-layer "${args[@]}" "$apk" >> "$run/$pkg.log" 2>&1

@@ -1,0 +1,13 @@
+// NeneOS: the kiosk user starts and stops the Android container (Waydroid)
+// through nene-android.service, from Settings › Android or by opening an
+// Android app. No other unit can be controlled this way.
+polkit.addRule(function (action, subject) {
+    if (subject.user == "webos" &&
+        action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "nene-android.service") {
+        var verb = action.lookup("verb");
+        if (verb == "start" || verb == "stop" || verb == "restart") {
+            return polkit.Result.YES;
+        }
+    }
+});

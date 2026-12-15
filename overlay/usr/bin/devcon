@@ -1,0 +1,196 @@
+#!/usr/bin/python3
+"""devcon: NeneOS Dev Containers from the command line.
+
+  devcon list                      containers, their disks and sessions
+  devcon create NAME [--size GB] [--release SUITE]
+  devcon enter NAME                a root shell in NAME, in this folder
+  devcon NAME                      (the same)
+  devcon run NAME -- CMD [ARGS…]   run one command in NAME, in this folder
+  devcon stop NAME                 end NAME's sessions and unmount its disk
+  devcon delete NAME               delete NAME and its virtual disk
+
+The folder you run devcon in is shared with the container at the same path
+(only folders in your NeneOS home). Everything else of the host stays out.
+"""
+
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import termios
+import tty
+
+SOCK = os.environ.get('DEVCON_SOCK', '/run/nene-devcon.sock')
+
+
+def connect(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(SOCK)
+    except OSError as e:
+        sys.exit(f'devcon: the Dev Containers service is not available ({e.strerror}).')
+    s.sendall((json.dumps(req) + '\n').encode())
+    return s
+
+
+def text_op(req, raw=False):
+    s = connect(req)
+    f = s.makefile('r', encoding='utf-8', errors='replace')
+    code = 1
+    for line in f:
+        if line.startswith('@@exit '):
+            code = int(line.split()[1])
+            break
+        if raw:
+            return line
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    return code
+
+
+def human(n):
+    for u in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if n < 1024 or u == 'TB':
+            return f'{n:.0f} {u}' if u in ('B', 'KB') else f'{n:.1f} {u}'
+        n /= 1024
+
+
+def cmd_list(json_out):
+    line = text_op({'op': 'list'}, raw=True)
+    if json_out:
+        print(line.strip())
+        return 0
+    d = json.loads(line)
+    if not d['containers']:
+        print('No containers yet. Make one with: devcon create NAME')
+        return 0
+    print(f'{"NAME":<20} {"RELEASE":<10} {"DISK":>9} {"USED":>9}  STATE')
+    for c in d['containers']:
+        state = 'creating' if c['building'] else (f'{c["sessions"]} open' if c['sessions'] else ('mounted' if c['mounted'] else 'stopped'))
+        print(f'{c["name"]:<20} {c["suite"]:<10} {human(c["size"]):>9} {human(c["used"]):>9}  {state}')
+    return 0
+
+
+def frame(t, payload=b''):
+    return t + struct.pack('>I', len(payload)) + payload
+
+
+def enter(name, cmd):
+    tty_in = os.isatty(0)
+    rows, cols = 24, 80
+    if tty_in:
+        cols, rows = os.get_terminal_size(0)
+    s = connect({'op': 'enter', 'name': name, 'cwd': os.getcwd(), 'rows': rows, 'cols': cols, 'cmd': cmd,
+                 'term': os.environ.get('TERM', 'xterm-256color'), 'display': os.environ.get('DISPLAY', ''),
+                 'xauthority': os.environ.get('XAUTHORITY') or os.path.expanduser('~/.Xauthority')})
+    # text until the pty starts (errors come as text)
+    head = b''
+    while not head.endswith(b'\n'):
+        c = s.recv(1)
+        if not c:
+            return 1
+        head += c
+    if head != b'@@pty\n':
+        sys.stdout.write(head.decode(errors='replace'))
+        rest = s.makefile('r', errors='replace')
+        code = 1
+        for line in rest:
+            if line.startswith('@@exit '):
+                code = int(line.split()[1])
+                break
+            sys.stdout.write(line)
+        return code
+
+    old = termios.tcgetattr(0) if tty_in else None
+    if tty_in:
+        tty.setraw(0)
+
+        def winch(*_):
+            c, r = os.get_terminal_size(0)
+            try:
+                s.sendall(frame(b'w', struct.pack('>HH', r, c)))
+            except OSError:
+                pass
+        signal.signal(signal.SIGWINCH, winch)
+    buf = b''
+    code = 0
+    try:
+        while True:
+            try:
+                r, _, _ = select.select([0, s], [], [])
+            except InterruptedError:
+                continue
+            if 0 in r:
+                data = os.read(0, 65536)
+                if not data:
+                    if not tty_in:
+                        r = [s]
+                    else:
+                        break
+                else:
+                    s.sendall(frame(b'd', data))
+            if s in r:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                done = False
+                while len(buf) >= 5:
+                    t, n = buf[:1], struct.unpack('>I', buf[1:5])[0]
+                    if len(buf) < 5 + n:
+                        break
+                    payload, buf = buf[5:5 + n], buf[5 + n:]
+                    if t == b'd':
+                        os.write(1, payload)
+                    elif t == b'x':
+                        code = struct.unpack('>i', payload)[0]
+                        done = True
+                if done:
+                    break
+    finally:
+        if old is not None:
+            termios.tcsetattr(0, termios.TCSADRAIN, old)
+    return code
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return 0
+    op, rest = argv[0], argv[1:]
+    if op in ('list', 'ls'):
+        return cmd_list('--json' in rest)
+    if op == 'create':
+        if not rest:
+            sys.exit('usage: devcon create NAME [--size GB] [--release SUITE]')
+        req = {'op': 'create', 'name': rest[0]}
+        it = iter(rest[1:])
+        for a in it:
+            if a == '--size':
+                req['size'] = int(next(it, '16').rstrip('Gg'))
+            elif a == '--release':
+                req['suite'] = next(it, '')
+        return text_op(req)
+    if op in ('delete', 'rm', 'stop'):
+        if not rest:
+            sys.exit(f'usage: devcon {op} NAME')
+        return text_op({'op': 'delete' if op == 'rm' else op, 'name': rest[0]})
+    if op == 'enter':
+        if not rest:
+            sys.exit('usage: devcon enter NAME')
+        return enter(rest[0], [])
+    if op in ('run', 'exec'):
+        if len(rest) < 2:
+            sys.exit('usage: devcon run NAME -- CMD [ARGS…]')
+        cmd = rest[1:]
+        if cmd and cmd[0] == '--':
+            cmd = cmd[1:]
+        return enter(rest[0], cmd)
+    return enter(op, rest[1:] if rest[:1] == ['--'] else rest)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,20 @@
+#!/bin/sh
+# NeneOS: keep the live initrd small. nouveau/nova + NVIDIA GSP firmware (>100 MB)
+# are left out of the initrd and load later from the root filesystem; the boot
+# splash uses simpledrm/efifb on those machines meanwhile.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0;; esac
+. /usr/share/initramfs-tools/hook-functions
+# initramfs-tools queues modules (and their firmware) and copies them after the
+# hooks have run: drop nouveau/nova from that queue.
+if [ -n "${__MODULES_TO_ADD:-}" ] && [ -f "$__MODULES_TO_ADD" ]; then
+    grep -vE '(^|/)(nouveau|nova|nova-core|nova_core)(\.ko.*)?$' "$__MODULES_TO_ADD" > "$__MODULES_TO_ADD.tmp" || true
+    mv "$__MODULES_TO_ADD.tmp" "$__MODULES_TO_ADD"
+fi
+# ...and anything already copied
+rm -rf "${DESTDIR}/usr/lib/firmware/nvidia" "${DESTDIR}/lib/firmware/nvidia"
+find "${DESTDIR}" -path '*/kernel/drivers/gpu/drm/nouveau' -prune -exec rm -rf {} + 2>/dev/null
+find "${DESTDIR}" -path '*/kernel/drivers/gpu/nova-core' -prune -exec rm -rf {} + 2>/dev/null
+find "${DESTDIR}" -path '*/kernel/drivers/gpu/drm/nova' -prune -exec rm -rf {} + 2>/dev/null
+exit 0

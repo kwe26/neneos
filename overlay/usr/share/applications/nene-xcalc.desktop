@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=XCalc
+Comment=Scientific calculator for X
+Exec=xcalc
+StartupWMClass=XCalc
+Categories=Utility;X11;

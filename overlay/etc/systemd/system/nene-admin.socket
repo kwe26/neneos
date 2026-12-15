@@ -1,0 +1,12 @@
+[Unit]
+Description=NeneOS administrator helper (requests from the kiosk user)
+
+[Socket]
+ListenStream=/run/nene-admin.sock
+Accept=yes
+SocketUser=root
+SocketGroup=webos
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

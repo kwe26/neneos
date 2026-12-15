@@ -1,0 +1,13 @@
+// NeneOS: the kiosk user sets the time zone, network time and the PC's name
+// (first-start setup and Settings › Time & language) without a password.
+polkit.addRule(function (action, subject) {
+    var allowed = [
+        "org.freedesktop.timedate1.set-timezone",
+        "org.freedesktop.timedate1.set-ntp",
+        "org.freedesktop.hostname1.set-hostname",
+        "org.freedesktop.hostname1.set-static-hostname"
+    ];
+    if (subject.user == "webos" && allowed.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+});

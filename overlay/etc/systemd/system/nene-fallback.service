@@ -1,0 +1,14 @@
+[Unit]
+Description=NeneOS graphics failure notice
+Conflicts=nene-kiosk.service
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/plymouth quit
+ExecStart=/opt/nene/fallback
+TTYPath=/dev/tty1
+TTYReset=yes
+StandardInput=tty
+StandardOutput=tty
+DynamicUser=yes
+NoNewPrivileges=yes

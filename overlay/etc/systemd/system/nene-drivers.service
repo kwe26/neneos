@@ -1,0 +1,13 @@
+[Unit]
+Description=NeneOS proprietary network driver picker (Broadcom wl, Realtek r8168/r8125)
+After=systemd-udev-trigger.service systemd-modules-load.service
+Before=NetworkManager.service network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/nene/drivers
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,76 @@
+#!/bin/sh
+# NeneOS driver picker (runs as root before NetworkManager).
+#
+# Broadcom Wi-Fi: devices supported by the proprietary "wl" driver
+# (BCM4311/4312/4313/4321/4322/43224/43225/43227/43228/4331/4352/4360, ...)
+# are switched to it, like Ubuntu's additional drivers do; the open b43/brcmsmac
+# drivers are unreliable on those chips.
+# Realtek Ethernet: the in-kernel r8169 is kept, unless it gave the card no
+# network interface; then the vendor r8168/r8125 driver is tried.
+#
+# Kernel command line: nene.drivers=open        never use proprietary drivers
+#                      nene.drivers=proprietary prefer them for every match
+mode=auto
+for a in $(cat /proc/cmdline); do
+    case "$a" in nene.drivers=*) mode="${a#nene.drivers=}" ;; esac
+done
+mkdir -p /run/nene
+state=/run/nene/drivers
+: > "$state"
+[ "$mode" = open ] && { echo "mode=open" >> "$state"; exit 0; }
+
+log() { echo "nene-drivers: $*"; echo "<6>nene-drivers: $*" > /dev/kmsg 2>/dev/null || true; }
+
+# Broadcom chips for "wl" (its own alias table is a catch-all for every
+# wireless controller, so it can't be used): BCM4311/4312/4313/4321/4322,
+# 43142, 43224/43225/43227/43228, 4331, 4352, 4360.
+WL_IDS="0576 4311 4312 4313 4315 4328 4329 432a 432b 432c 432d 4331 4353 4357 4358 4359 4360 4365 43a0 43b1 4727 a8d8"
+
+# does module $1 claim the device at sysfs path $3 (modalias $2)?
+claims() {
+    if [ "$1" = wl ]; then
+        [ "$(cat "$3/vendor")" = 0x14e4 ] || return 1
+        id=$(sed 's/^0x//' "$3/device")
+        case " $WL_IDS " in *" $id "*) return 0 ;; esac
+        return 1
+    fi
+    for pat in $(modinfo -F alias "$1" 2>/dev/null); do
+        case "$2" in $pat) return 0 ;; esac
+    done
+    return 1
+}
+
+udevadm settle -t 15 2>/dev/null || true
+
+for dev in /sys/bus/pci/devices/*; do
+    case "$(cat "$dev/class")" in 0x02*) ;; *) continue ;; esac   # network controllers
+    addr=$(basename "$dev")
+    alias=$(cat "$dev/modalias")
+    bound=""
+    [ -e "$dev/driver" ] && bound=$(basename "$(readlink "$dev/driver")")
+    hasnet=no
+    [ -d "$dev/net" ] && hasnet=yes
+    for prop in wl r8168 r8125; do
+        claims "$prop" "$alias" "$dev" || continue
+        if [ "$prop" != wl ] && [ "$mode" != proprietary ] && [ "$hasnet" = yes ]; then
+            echo "$addr $bound open" >> "$state"
+            continue 2
+        fi
+        [ "$bound" = "$prop" ] && { echo "$addr $prop proprietary" >> "$state"; continue 2; }
+        log "$addr: ${bound:-no driver} -> $prop"
+        [ -n "$bound" ] && echo "$addr" > "$dev/driver/unbind" 2>/dev/null
+        if [ "$prop" = wl ]; then
+            modprobe -r b43 b43legacy brcmsmac bcma ssb 2>/dev/null || true
+        fi
+        if modprobe "$prop"; then
+            [ -e "$dev/driver" ] || echo "$addr" > "/sys/bus/pci/drivers/$prop/bind" 2>/dev/null
+            echo "$addr $prop proprietary" >> "$state"
+        else
+            log "$addr: loading $prop failed, restoring ${bound:-nothing}"
+            [ -n "$bound" ] && echo "$addr" > "/sys/bus/pci/drivers/$bound/bind" 2>/dev/null
+            echo "$addr ${bound:-none} open" >> "$state"
+        fi
+        continue 2
+    done
+done
+exit 0

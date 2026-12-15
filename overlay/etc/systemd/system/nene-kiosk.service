@@ -1,0 +1,62 @@
+[Unit]
+Description=NeneOS kiosk (Flutter shell on X11, autologin as webos)
+After=systemd-user-sessions.service systemd-logind.service plymouth-quit-wait.service nene-boot-mode.service
+# not while Advanced Terminal has this boot (nene-rootterm.service)
+ConditionPathExists=!/run/nene/root-terminal.json
+Wants=systemd-logind.service
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+# If X can't start at all (no usable GPU), stop flashing the screen after a
+# few tries and explain what to do instead.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+OnFailure=nene-fallback.service
+
+[Service]
+User=webos
+PAMName=nene-kiosk
+WorkingDirectory=~
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+Environment=XDG_SESSION_TYPE=x11
+ExecStartPre=-/usr/bin/plymouth quit --retain-splash
+ExecStart=/usr/bin/xinit /opt/nene/session -- /opt/nene/xserver :0 vt1 -keeptty -nolisten tcp -novtswitch -background none -s 0 -dpms
+Restart=always
+RestartSec=2
+
+# --- limited capabilities / sandboxing ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+ProtectSystem=strict
+# /run/user/<uid>: Wayland socket of nene-droidwm (Android windows)
+ReadWritePaths=/home/webos -/run/user
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+# Not ProtectKernelTunables, ProtectKernelLogs or ProtectHostname: they mount
+# over parts of /proc, and the kernel then refuses the fresh /proc that
+# bubblewrap mounts in a new PID namespace ("Can't mount proc"), which breaks
+# WebKit's web-process sandbox (Android sign-in pages) and Flatpak. Without
+# capabilities the kiosk user can't write /proc/sys, read the kernel log or set
+# the hostname anyway.
+LockPersonality=yes
+RestrictRealtime=yes
+# Flatpak (bubblewrap) and Firefox's content sandbox build their sandboxes
+# from unprivileged user namespaces. They only gain capabilities inside those
+# namespaces; the kiosk itself still has none (see above).
+RestrictNamespaces=no
+# x86: 32-bit Windows programs (Wine's i386 half)
+SystemCallArchitectures=native x86
+
+[Install]
+WantedBy=graphical.target

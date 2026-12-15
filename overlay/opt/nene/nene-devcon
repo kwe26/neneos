@@ -1,0 +1,584 @@
+#!/usr/bin/python3
+"""NeneOS Dev Containers: the root side.
+
+Each container is an Ubuntu system (debootstrap) on its own virtual disk:
+a sparse ext4 image in /var/lib/nene/devcon/<name>.img. It is entered with
+bubblewrap inside a user namespace, so the container's root is root only in
+there: on the host it is an unprivileged id (CONTAINER_BASE + n), and the
+disk is mounted with an id-mapped mount that turns those ids back into
+the plain 0..65535 stored on the disk.
+
+The container shares the network (apt works) and the NeneOS X display
+(Linux GUI apps show as NeneOS windows). It sees the host's files only for
+the folder it was opened from (bind-mounted at the same path).
+
+Started by systemd per connection (nene-devcon.socket, Accept=yes) with the
+connection on stdin/stdout. The client (devcon) sends one JSON line:
+  {"op": "list"} | {"op": "create", "name", "size", "suite"} |
+  {"op": "delete", "name"} | {"op": "stop", "name"} |
+  {"op": "enter", "name", "cwd", "rows", "cols", "cmd": [...], "display", "xauthority"}
+Text ops stream output lines and end with "@@exit <code>". "enter" switches
+to binary frames (type byte, u32 length, payload): d=data, w=winsize
+(u16 rows, u16 cols), x=exit code (i32).
+"""
+
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+STORE = os.environ.get('NENE_DEVCON_STORE', '/var/lib/nene/devcon')
+RUN = os.environ.get('NENE_DEVCON_RUN', '/run/nene-devcon')
+LOG = os.environ.get('NENE_DEVCON_LOG', '/var/log/nene-devcon.log')
+CONTAINER_BASE = 524288      # host id of container root
+CONTAINER_IDS = 65536
+KIOSK_HOME = os.environ.get('NENE_DEVCON_HOME', '/home/webos')
+NAME_RE = re.compile(r'^[a-z][a-z0-9-]{0,30}$')
+SUITES = ('resolute', 'questing', 'noble', 'jammy')
+INCLUDE = 'ca-certificates,nano,less,curl,wget,bash-completion,iproute2,iputils-ping,procps,locales,apt-utils,gnupg'
+
+conn = socket.socket(fileno=0)
+out = sys.stdout
+
+
+def log(msg):
+    try:
+        with open(LOG, 'a') as f:
+            f.write(time.strftime('%F %T ') + msg + '\n')
+    except OSError:
+        pass
+
+
+def say(text=''):
+    try:
+        conn.sendall((text + '\n').encode())
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+def finish(code):
+    say(f'@@exit {code}')
+    sys.exit(0)
+
+
+def fail(msg, code=1):
+    say(f'devcon: {msg}')
+    finish(code)
+
+
+def peer_uid():
+    creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+    _, uid, _ = struct.unpack('3i', creds)
+    return uid
+
+
+def lock():
+    # container trees and shared-folder binds are mounted in here: only root
+    # and the containers' own ids (bwrap runs as those) may pass, not webos
+    os.makedirs(RUN, mode=0o710, exist_ok=True)
+    os.chown(RUN, 0, CONTAINER_BASE)
+    os.chmod(RUN, 0o710)
+    f = open(f'{RUN}/.lock', 'w')
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def img(name):
+    return f'{STORE}/{name}.img'
+
+
+def mnt(name):
+    return f'{RUN}/{name}'
+
+
+def is_mounted(path):
+    return subprocess.run(['mountpoint', '-q', path]).returncode == 0
+
+
+def meta(name):
+    try:
+        with open(f'{STORE}/{name}.json') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def sessions(name):
+    """Live sessions: pid files of running `enter`s."""
+    d = f'{RUN}/sessions'
+    n = 0
+    if os.path.isdir(d):
+        for f in os.listdir(d):
+            if not f.startswith(name + '.'):
+                continue
+            try:
+                os.kill(int(f.rsplit('.', 1)[1]), 0)
+                n += 1
+            except (ValueError, ProcessLookupError):
+                try:
+                    os.unlink(f'{d}/{f}')
+                except OSError:
+                    pass
+    return n
+
+
+def check_name(name):
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        fail('names use lowercase letters, digits and "-" (start with a letter, at most 31).')
+
+
+def mount_idmapped(name):
+    m = mnt(name)
+    if is_mounted(m):
+        return
+    os.makedirs(m, exist_ok=True)
+    r = subprocess.run(['mount', '-o', f'loop,X-mount.idmap=b:0:{CONTAINER_BASE}:{CONTAINER_IDS}', img(name), m],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        fail(f'could not mount the disk of "{name}": {r.stderr.strip()}')
+
+
+def umount(name):
+    m = mnt(name)
+    if is_mounted(m):
+        r = subprocess.run(['umount', m], capture_output=True, text=True)
+        if r.returncode != 0:
+            return r.stderr.strip() or 'busy'
+    try:
+        os.rmdir(m)
+    except OSError:
+        pass
+    return None
+
+
+# --------------------------------------------------------------------- ops
+
+def op_list(_req):
+    os.makedirs(STORE, exist_ok=True)
+    items = []
+    for f in sorted(os.listdir(STORE)):
+        if not f.endswith('.img'):
+            continue
+        name = f[:-4]
+        st = os.stat(img(name))
+        m = meta(name)
+        items.append({
+            'name': name,
+            'suite': m.get('suite', '?'),
+            'created': m.get('created', 0),
+            'size': st.st_size,
+            'used': st.st_blocks * 512,
+            'mounted': is_mounted(mnt(name)),
+            'sessions': sessions(name),
+            'building': os.path.exists(f'{RUN}/.build-{name}'),
+        })
+    du = shutil.disk_usage(STORE)
+    say(json.dumps({'containers': items, 'free': du.free, 'suites': SUITES, 'store': STORE}))
+    finish(0)
+
+
+def host_mirror():
+    try:
+        with open('/etc/apt/sources.list.d/ubuntu.sources') as f:
+            for line in f:
+                if line.startswith('URIs:'):
+                    return line.split()[1]
+    except OSError:
+        pass
+    return 'http://archive.ubuntu.com/ubuntu'
+
+
+def op_create(req):
+    name = req.get('name')
+    check_name(name)
+    suite = req.get('suite') or SUITES[0]
+    if suite not in SUITES:
+        fail(f'unknown release "{suite}" (one of: {", ".join(SUITES)}).')
+    size_gb = int(req.get('size') or 16)
+    if not 4 <= size_gb <= 512:
+        fail('the disk size must be between 4 and 512 GB.')
+    os.makedirs(STORE, mode=0o700, exist_ok=True)
+    with lock():
+        if os.path.exists(img(name)):
+            fail(f'"{name}" already exists.')
+        free = shutil.disk_usage(STORE).free
+        if free < 2 * 1024 ** 3:
+            fail(f'not enough free space ({free // 1024 ** 2} MB; a new container needs about 2 GB to start).')
+        build = f'{RUN}/.build-{name}'
+        os.makedirs(build, exist_ok=True)
+        with open(img(name), 'wb') as f:
+            f.truncate(size_gb * 1024 ** 3)   # sparse: grows as it fills
+    log(f'create {name} {suite} {size_gb}G by uid {peer_uid()}')
+    ok = False
+    try:
+        say(f'Creating a {size_gb} GB virtual disk…')
+        r = subprocess.run(['mkfs.ext4', '-q', '-F', '-L', f'devcon-{name}'[:16], img(name)], capture_output=True, text=True)
+        if r.returncode != 0:
+            fail('mkfs: ' + r.stderr.strip())
+        r = subprocess.run(['mount', '-o', 'loop', img(name), build], capture_output=True, text=True)
+        if r.returncode != 0:
+            fail('mount: ' + r.stderr.strip())
+        mirror = host_mirror()
+        say(f'Downloading Ubuntu ({suite}) from {mirror}… this takes a few minutes.')
+        p = subprocess.Popen(['debootstrap', '--variant=minbase', f'--include={INCLUDE}',
+                              '--components=main,universe', suite, build, mirror],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in p.stdout:
+            line = line.rstrip()
+            if line.startswith(('I: Retrieving', 'I: Validating')) and not line.endswith(('Release', 'Packages')):
+                continue   # one line per package is too much
+            say(line)
+        if p.wait() != 0:
+            fail('debootstrap failed (is the internet connection up?).')
+        say('Setting up the container…')
+        etc = f'{build}/etc'
+        with open(f'{etc}/apt/sources.list.d/ubuntu.sources', 'w') as f:
+            f.write(f'Types: deb\nURIs: {mirror}\nSuites: {suite} {suite}-updates {suite}-security\n'
+                    'Components: main universe restricted multiverse\n'
+                    'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n')
+        try:
+            os.unlink(f'{etc}/apt/sources.list')
+        except OSError:
+            pass
+        with open(f'{etc}/hostname', 'w') as f:
+            f.write(name + '\n')
+        with open(f'{etc}/hosts', 'w') as f:
+            f.write(f'127.0.0.1 localhost\n127.0.1.1 {name}\n::1 localhost ip6-localhost ip6-loopback\n')
+        # a plain file: the host's resolver settings are bound over it
+        if os.path.islink(f'{etc}/resolv.conf') or os.path.exists(f'{etc}/resolv.conf'):
+            os.unlink(f'{etc}/resolv.conf')
+        open(f'{etc}/resolv.conf', 'w').close()
+        with open(f'{etc}/profile.d/devcon.sh', 'w') as f:
+            f.write('# NeneOS Dev Container\n'
+                    'export DEVCON_NAME=' + name + '\n'
+                    'PS1=\'\\[\\e[38;5;141m\\][' + name + ']\\[\\e[0m\\] \\[\\e[38;5;211m\\]\\u\\[\\e[0m\\]:\\[\\e[38;5;111m\\]\\w\\[\\e[0m\\]\\$ \'\n')
+        with open(f'{build}/root/.bashrc', 'a') as f:
+            f.write('\n[ -f /etc/profile.d/devcon.sh ] && . /etc/profile.d/devcon.sh\n'
+                    '[ -f /usr/share/bash-completion/bash_completion ] && . /usr/share/bash-completion/bash_completion\n')
+        # services can't start in a container (no systemd inside)
+        with open(f'{build}/usr/sbin/policy-rc.d', 'w') as f:
+            f.write('#!/bin/sh\nexit 101\n')
+        os.chmod(f'{build}/usr/sbin/policy-rc.d', 0o755)
+        subprocess.run(['chroot', build, 'apt-get', 'clean'], capture_output=True)
+        with open(f'{STORE}/{name}.json', 'w') as f:
+            json.dump({'name': name, 'suite': suite, 'created': int(time.time()), 'size': size_gb}, f)
+        ok = True
+    finally:
+        subprocess.run(['umount', '-R', build], capture_output=True)
+        try:
+            os.rmdir(build)
+        except OSError:
+            pass
+        if not ok:
+            for p in (img(name), f'{STORE}/{name}.json'):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+    say(f'Container "{name}" is ready. Open it with: devcon enter {name}')
+    log(f'created {name}')
+    finish(0)
+
+
+def op_delete(req):
+    name = req.get('name')
+    check_name(name)
+    with lock():
+        if not os.path.exists(img(name)):
+            fail(f'no container "{name}".')
+        if sessions(name):
+            fail(f'"{name}" is open in a terminal: close it first.')
+        err = umount(name)
+        if err:
+            fail(f'"{name}" is still in use: {err}')
+        os.unlink(img(name))
+        try:
+            os.unlink(f'{STORE}/{name}.json')
+        except OSError:
+            pass
+    log(f'delete {name} by uid {peer_uid()}')
+    say(f'Deleted "{name}".')
+    finish(0)
+
+
+def op_stop(req):
+    name = req.get('name')
+    check_name(name)
+    with lock():
+        d = f'{RUN}/sessions'
+        if os.path.isdir(d):
+            for f in os.listdir(d):
+                if f.startswith(name + '.'):
+                    try:
+                        os.killpg(int(f.rsplit('.', 1)[1]), signal.SIGHUP)
+                    except (ValueError, OSError):
+                        pass
+        time.sleep(0.5)
+        err = umount(name)
+    say(f'Stopped "{name}".' if not err else f'"{name}" is still busy: {err}')
+    finish(0 if not err else 1)
+
+
+# -------------------------------------------------------------------- enter
+
+def frame(t, payload=b''):
+    return t + struct.pack('>I', len(payload)) + payload
+
+
+def recv_exact(n):
+    b = b''
+    while len(b) < n:
+        c = conn.recv(n - len(b))
+        if not c:
+            return None
+        b += c
+    return b
+
+
+def _pin(rp, uid, directory):
+    """Open what rp names without following a last symlink and check that the
+    caller owns it: from here on the fd is used, never the path, so swapping
+    in a symlink after the check (to /etc, say) changes nothing."""
+    try:
+        fd = os.open(rp, (os.O_DIRECTORY if directory else 0) | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    st = os.fstat(fd)
+    real = os.readlink(f'/proc/self/fd/{fd}')
+    if (st.st_uid != uid and uid != 0) or st.st_uid == 0 or not (real == KIOSK_HOME or real.startswith(KIOSK_HOME + '/')):
+        os.close(fd)
+        return None
+    return fd
+
+
+def shared_path(p, uid):
+    """The folder to share with the container, if it may be shared: only
+    under the kiosk's home (NeneOS accounts live there), owned by the caller.
+    (path, pinned fd) or None."""
+    if not p:
+        return None
+    rp = os.path.realpath(p)
+    if not (rp == KIOSK_HOME or rp.startswith(KIOSK_HOME + '/')):
+        return None
+    if rp == KIOSK_HOME and uid != 0:
+        return None   # the shell's own settings: not the whole thing
+    fd = _pin(rp, uid, True)
+    return None if fd is None else (rp, fd)
+
+
+def x_auth(name, path, uid):
+    """A copy of the X cookie the container can read (FamilyWild, since the
+    container has its own host name)."""
+    if not path:
+        return None
+    fd = _pin(os.path.realpath(path), uid, False)
+    if fd is None:
+        return None
+    dst = f'{RUN}/{name}.xauth.{os.getpid()}'
+    try:
+        lst = subprocess.run(['xauth', '-f', f'/proc/self/fd/{fd}', 'nlist'], capture_output=True, text=True,
+                             pass_fds=(fd,)).stdout
+        os.close(fd)
+        wild = ''.join('ffff' + l[4:] + '\n' for l in lst.splitlines() if l)
+        open(dst, 'w').close()
+        subprocess.run(['xauth', '-f', dst, 'nmerge', '-'], input=wild, text=True, capture_output=True)
+        os.chown(dst, CONTAINER_BASE, CONTAINER_BASE)
+        os.chmod(dst, 0o600)
+        return dst
+    except (OSError, FileNotFoundError):
+        return None
+
+
+def op_enter(req):
+    uid = peer_uid()
+    name = req.get('name')
+    check_name(name)
+    with lock():
+        if not os.path.exists(img(name)):
+            fail(f'no container "{name}" (see: devcon list).')
+        if os.path.exists(f'{RUN}/.build-{name}'):
+            fail(f'"{name}" is still being created.')
+        mount_idmapped(name)
+    root = mnt(name)
+    pinned = shared_path(req.get('cwd'), uid)
+    share, share_fd = pinned if pinned else (None, None)
+    xa = x_auth(name, req.get('xauthority'), uid)
+    display = req.get('display') or ''
+    cmd = req.get('cmd') or []
+    if not isinstance(cmd, list) or not all(isinstance(c, str) for c in cmd):
+        fail('bad command')
+
+    args = ['bwrap', '--bind', root, '/', '--dev', '/dev', '--proc', '/proc',
+            '--perms', '1777', '--tmpfs', '/tmp', '--tmpfs', '/run', '--perms', '1777', '--dir', '/run/lock',
+            '--ro-bind', '/etc/resolv.conf', '/etc/resolv.conf',
+            '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try',
+            '--hostname', name, '--die-with-parent', '--cap-add', 'ALL',
+            '--clearenv', '--setenv', 'HOME', '/root', '--setenv', 'USER', 'root', '--setenv', 'LOGNAME', 'root',
+            '--setenv', 'TERM', req.get('term') or 'xterm-256color', '--setenv', 'LANG', 'C.UTF-8',
+            '--setenv', 'PATH', '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            '--setenv', 'DEVCON_NAME', name]
+    if os.path.isdir('/run/systemd/resolve'):
+        args += ['--ro-bind', '/run/systemd/resolve', '/run/systemd/resolve']
+    share_mnt = None
+    if share:
+        # the shared folder through an id-mapped bind: its owner (the kiosk
+        # user) is the container's root in there, so root can write it and
+        # new files stay owned by the kiosk user on the host
+        st = os.fstat(share_fd)
+        share_mnt = f'{RUN}/share.{os.getpid()}'
+        os.makedirs(share_mnt, exist_ok=True)
+        r = subprocess.run(['mount', '--no-canonicalize', '--bind', '-o',
+                            f'nosuid,nodev,X-mount.idmap=u:{st.st_uid}:{CONTAINER_BASE}:1 g:{st.st_gid}:{CONTAINER_BASE}:1',
+                            f'/proc/self/fd/{share_fd}', share_mnt], capture_output=True, text=True, pass_fds=(share_fd,))
+        os.close(share_fd)
+        if r.returncode != 0:
+            log(f'share {share}: {r.stderr.strip()}')
+            os.rmdir(share_mnt)
+            share_mnt, share = None, None
+    if share:
+        args += ['--bind', share_mnt, share, '--chdir', share]
+    else:
+        args += ['--chdir', '/root']
+    if display and re.match(r'^:\d+(\.\d+)?$', display):
+        # the X server's abstract socket is reachable (same network
+        # namespace); the path socket covers clients that only try that
+        args += ['--setenv', 'DISPLAY', display]
+        if os.path.isdir('/tmp/.X11-unix'):
+            args += ['--ro-bind', '/tmp/.X11-unix', '/tmp/.X11-unix']
+    if xa:
+        args += ['--ro-bind', xa, '/tmp/.Xauthority', '--setenv', 'XAUTHORITY', '/tmp/.Xauthority']
+    args += cmd if cmd else ['/bin/bash', '-l']
+
+    rows, cols = int(req.get('rows') or 24), int(req.get('cols') or 80)
+    master, slave = pty.openpty()
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+    go_r, go_w = os.pipe()
+    ready_r, ready_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(master)
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            for fd in (0, 1, 2):
+                os.dup2(slave, fd)
+            if slave > 2:
+                os.close(slave)
+            os.setgroups([])   # no host groups follow into the container
+            os.unshare(os.CLONE_NEWUSER)
+            os.write(ready_w, b'1')
+            os.read(go_r, 1)
+            os.setresgid(0, 0, 0)
+            os.setresuid(0, 0, 0)
+            os.execvp('bwrap', args)
+        except Exception as e:  # noqa: BLE001
+            os.write(2, f'devcon: {e}\r\n'.encode())
+        os._exit(127)
+    os.close(slave)
+    os.read(ready_r, 1)
+    with open(f'/proc/{pid}/uid_map', 'w') as f:
+        f.write(f'0 {CONTAINER_BASE} {CONTAINER_IDS}\n')
+    # setgroups stays allowed: apt drops to its _apt user with it
+    with open(f'/proc/{pid}/gid_map', 'w') as f:
+        f.write(f'0 {CONTAINER_BASE} {CONTAINER_IDS}\n')
+    os.write(go_w, b'1')
+    os.makedirs(f'{RUN}/sessions', exist_ok=True)
+    sess = f'{RUN}/sessions/{name}.{pid}'
+    open(sess, 'w').close()
+    log(f'enter {name} pid {pid} uid {uid} share {share}')
+
+    say_raw = conn.sendall
+    say_raw(b'@@pty\n')
+    buf = b''
+    code = 0
+    try:
+        while True:
+            r, _, _ = select.select([master, conn], [], [])
+            if master in r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    data = b''
+                if not data:
+                    break
+                say_raw(frame(b'd', data))
+            if conn in r:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    os.killpg(pid, signal.SIGHUP)
+                    break
+                buf += chunk
+                while len(buf) >= 5:
+                    t, n = buf[:1], struct.unpack('>I', buf[1:5])[0]
+                    if len(buf) < 5 + n:
+                        break
+                    payload, buf = buf[5:5 + n], buf[5 + n:]
+                    if t == b'd':
+                        os.write(master, payload)
+                    elif t == b'w' and n == 4:
+                        rr, cc = struct.unpack('>HH', payload)
+                        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rr, cc, 0, 0))
+                        try:
+                            os.killpg(pid, signal.SIGWINCH)
+                        except OSError:
+                            pass
+    except (BrokenPipeError, ConnectionResetError):
+        try:
+            os.killpg(pid, signal.SIGHUP)
+        except OSError:
+            pass
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    if share_mnt:
+        subprocess.run(['umount', '-l', share_mnt], capture_output=True)
+        try:
+            os.rmdir(share_mnt)
+        except OSError:
+            pass
+    for p in (sess, xa):
+        if p:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+    log(f'exit {name} pid {pid} code {code}')
+    try:
+        say_raw(frame(b'x', struct.pack('>i', code)))
+    except OSError:
+        pass
+
+
+def main():
+    uid = peer_uid()
+    line = b''
+    while not line.endswith(b'\n'):
+        c = conn.recv(1)
+        if not c:
+            return
+        line += c
+        if len(line) > 65536:
+            return
+    try:
+        req = json.loads(line)
+    except ValueError:
+        fail('bad request')
+    if uid != 0 and not os.path.exists(KIOSK_HOME):
+        fail('not allowed')
+    op = req.get('op')
+    {'list': op_list, 'create': op_create, 'delete': op_delete, 'stop': op_stop,
+     'enter': op_enter}.get(op, lambda _r: fail(f'unknown command "{op}"'))(req)
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    main()

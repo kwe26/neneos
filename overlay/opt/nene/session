@@ -1,0 +1,67 @@
+#!/bin/sh
+# NeneOS X session: started by xinit as the unprivileged kiosk user.
+. /etc/nene/session.conf 2>/dev/null
+
+LOG_DIR="$HOME/.cache/nene"
+mkdir -p "$LOG_DIR"
+[ -f "$LOG_DIR/session.log" ] && mv -f "$LOG_DIR/session.log" "$LOG_DIR/session.log.old"
+exec >"$LOG_DIR/session.log" 2>&1
+echo "NeneOS session $(date)"
+
+xset s off s noblank -dpms 2>/dev/null || true
+xsetroot -solid '#0d0b14' 2>/dev/null || true
+/opt/nene/display
+
+# Flatpak: apps installed from the Store live in the user installation; make
+# their .desktop files and icons visible and keep Flathub configured.
+export XDG_DATA_DIRS="$HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+if command -v flatpak >/dev/null 2>&1 && [ -f /usr/share/nene/flathub.flatpakrepo ]; then
+    flatpak --user remote-add --if-not-exists flathub /usr/share/nene/flathub.flatpakrepo \
+        >/dev/null 2>&1 &
+fi
+
+export NO_AT_BRIDGE=1        # no accessibility bus in the kiosk session
+export GDK_BACKEND=x11
+
+# Virtual GPUs whose 3D drivers make Flutter flicker or fail get llvmpipe.
+virt=$(systemd-detect-virt --vm 2>/dev/null || echo none)
+case "${NENE_GL:-auto}" in
+    software) export LIBGL_ALWAYS_SOFTWARE=1 ;;
+    hardware) ;;
+    *) case "$virt" in
+           vmware|oracle|microsoft|parallels) export LIBGL_ALWAYS_SOFTWARE=1 ;;
+       esac ;;
+esac
+echo "virt=$virt LIBGL_ALWAYS_SOFTWARE=${LIBGL_ALWAYS_SOFTWARE:-0}"
+export NENE_VIRT="$virt"
+
+# A session D-Bus for the shell and the Linux apps it launches. The loop
+# restarts the shell when it exits ("Restart shell" exits with 0). If it keeps
+# crashing right after start, switch to software GL and back off instead of
+# flashing the screen.
+exec dbus-run-session -- sh -c '
+    # Secret Service (org.freedesktop.secrets) for apps that keep accounts and
+    # passwords: Android apps through ATL (microG'"'"'s Google accounts), browsers.
+    # The kiosk user has no login password, so the keyring'"'"'s is empty.
+    if command -v gnome-keyring-daemon >/dev/null 2>&1; then
+        printf "" | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1
+        gnome-keyring-daemon --start --components=secrets >/dev/null 2>&1
+    fi
+    fails=0
+    while true; do
+        start=$(date +%s)
+        /opt/nene/app/nene_shell
+        rc=$?
+        if [ $rc -ne 0 ] && [ $(( $(date +%s) - start )) -lt 15 ]; then
+            fails=$((fails + 1))
+            echo "shell exited with $rc after a short run (failure $fails)"
+            if [ $fails -ge 2 ] && [ -z "$LIBGL_ALWAYS_SOFTWARE" ]; then
+                echo "falling back to software OpenGL"
+                export LIBGL_ALWAYS_SOFTWARE=1
+            fi
+            sleep $(( fails < 10 ? fails : 10 ))
+        else
+            fails=0
+            sleep 1
+        fi
+    done'

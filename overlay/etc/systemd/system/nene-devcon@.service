@@ -1,0 +1,11 @@
+[Unit]
+Description=NeneOS Dev Containers request
+
+[Service]
+ExecStart=/opt/nene/nene-devcon
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# a container session lasts as long as its terminal
+TimeoutStopSec=5
+KillMode=mixed

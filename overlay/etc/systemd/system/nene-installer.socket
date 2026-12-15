@@ -1,0 +1,16 @@
+# NeneOS installer helper: the kiosk session (sandboxed: no setuid, no new
+# privileges) asks root to install, update or restore over this socket. Only
+# the kiosk user's group can connect; the helper itself refuses to touch disks
+# unless NeneOS was started from a live USB/DVD or from NeneOS Recovery.
+[Unit]
+Description=NeneOS installer socket
+
+[Socket]
+ListenStream=/run/nene-installer.sock
+SocketUser=root
+SocketGroup=webos
+SocketMode=0660
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

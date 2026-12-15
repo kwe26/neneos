@@ -1,0 +1,368 @@
+#!/usr/bin/python3
+"""NeneOS administrator helper (root side of Advanced Terminal).
+
+NeneOS accounts all run as the one kiosk user, so the kiosk can't be
+trusted to say who is an administrator or what their password is. This
+service keeps its own, root-only record of administrator passwords
+(/var/lib/nene/admin-auth.json, scrypt).
+
+Who may be enrolled: the first administrator while the record is empty
+(set-up); after that only someone an enrolled administrator vouched for
+with their own password ("grant", when an administrator creates another one
+or promotes an account), at that person's next sign-in. So writing an
+"administrator" into the kiosk's account file gets nobody root. Changing a
+password needs the old one.
+
+Advanced Terminal: after checking the password (asked twice), it takes a
+squashfs backup of the system (if there is room, or if asked to go on
+without), records who asked, and reboots once into a root terminal
+(nene-rootterm.service) instead of the desktop.
+
+Started per connection (nene-admin.socket); one JSON request line in,
+output lines and "@@exit <code>" out. "@@progress <pct> <text>" lines
+report backup progress.
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+AUTH = '/var/lib/nene/admin-auth.json'
+REQUEST = '/var/lib/nene/root-terminal.request'
+BACKUP_DIR = '/var/backups/nene'
+AUDIT_DIR = '/var/log/nene/root-terminal'
+KEEP_BACKUPS = 2
+# not in a system backup: people's files, the backups themselves, container
+# disks, the recovery image, swap, caches and virtual filesystems
+EXCLUDE = ['proc', 'sys', 'dev', 'run', 'tmp', 'var/tmp', 'mnt', 'media', 'home', 'var/backups/nene',
+           'var/lib/nene/devcon', 'swapfile', 'var/cache/apt/archives', 'lost+found', 'nene-recovery']
+USER_RE = re.compile(r'^[a-z_][a-z0-9_-]{0,31}$')
+
+conn = socket.socket(fileno=0)
+
+
+def say(text=''):
+    try:
+        conn.sendall((text + '\n').encode())
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+def finish(code=0):
+    say(f'@@exit {code}')
+    sys.exit(0)
+
+
+def fail(msg, code=1):
+    say(msg)
+    finish(code)
+
+
+def audit(msg):
+    os.makedirs(AUDIT_DIR, mode=0o700, exist_ok=True)
+    with open(f'{AUDIT_DIR}/audit.log', 'a') as f:
+        f.write(time.strftime('%F %T ') + msg + '\n')
+
+
+# ------------------------------------------------------------------ passwords
+
+def load():
+    try:
+        with open(AUTH) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {'users': {}, 'fails': {}}
+
+
+def save(d):
+    os.makedirs(os.path.dirname(AUTH), exist_ok=True)
+    tmp = AUTH + '.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(d, f)
+    os.replace(tmp, AUTH)
+
+
+def hash_pw(pw, salt):
+    return hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=1).hex()
+
+
+def set_pw(d, user, pw):
+    salt = os.urandom(16).hex()
+    d['users'][user] = {'salt': salt, 'hash': hash_pw(pw, salt), 'since': int(time.time())}
+
+
+def check_pw(d, user, pw):
+    """True/False; locked out after 5 wrong tries in 10 minutes."""
+    now = time.time()
+    fails = [t for t in d.setdefault('fails', {}).get(user, []) if now - t < 600]
+    if len(fails) >= 5:
+        fail('Too many wrong passwords. Try again in a few minutes.', 3)
+    e = d['users'].get(user)
+    ok = e is not None and hmac.compare_digest(hash_pw(pw, e['salt']), e['hash'])
+    if not ok:
+        time.sleep(1.5)
+        fails.append(now)
+    else:
+        fails = []
+    d['fails'][user] = fails
+    save(d)
+    return ok
+
+
+def user_of(req):
+    u = req.get('user')
+    if not isinstance(u, str) or not USER_RE.match(u):
+        fail('bad user name')
+    return u
+
+
+GRANT_DAYS = 30
+
+
+def may_enroll(d, u):
+    """First administrator (empty record), or vouched for by an enrolled one."""
+    if not d['users']:
+        return True
+    g = d.setdefault('grants', {}).get(u)
+    return g is not None and time.time() - g.get('time', 0) < GRANT_DAYS * 86400
+
+
+def op_enroll(req):
+    u, pw = user_of(req), req.get('password') or ''
+    d = load()
+    if not pw:
+        finish(0)
+    if u in d['users']:
+        say('known')
+        finish(0)
+    if not may_enroll(d, u):
+        audit(f'refused to enroll {u}: no administrator vouched for them')
+        fail('An administrator has to approve this account first.', 4)
+    by = d.get('grants', {}).pop(u, {}).get('by')
+    set_pw(d, u, pw)
+    save(d)
+    audit(f'enrolled administrator {u}' + (f' (approved by {by})' if by else ' (first administrator)'))
+    say('enrolled')
+    finish(0)
+
+
+def op_grant(req):
+    """An enrolled administrator vouches for another account."""
+    u = user_of(req)
+    by = req.get('by')
+    if not isinstance(by, str) or not USER_RE.match(by):
+        fail('bad user name')
+    d = load()
+    if by not in d['users'] or not check_pw(d, by, req.get('password') or ''):
+        audit(f'refused grant for {u}: {by} is not a verified administrator')
+        fail('Only an administrator, with their password, can approve this.', 2)
+    d.setdefault('grants', {})[u] = {'by': by, 'time': int(time.time())}
+    save(d)
+    audit(f'{by} approved {u} as administrator')
+    finish(0)
+
+
+def op_revoke(req):
+    """An enrolled administrator takes administrator rights away from u."""
+    u, by = user_of(req), req.get('by')
+    d = load()
+    if by not in d['users'] or not check_pw(d, by, req.get('password') or ''):
+        fail('Only an administrator, with their password, can do this.', 2)
+    d['users'].pop(u, None)
+    d.setdefault('grants', {}).pop(u, None)
+    save(d)
+    audit(f'{by} removed administrator {u}')
+    finish(0)
+
+
+def op_change(req):
+    u = user_of(req)
+    old, new = req.get('old') or '', req.get('new') or ''
+    d = load()
+    if u in d['users']:
+        if not check_pw(d, u, old):
+            fail('The old password is wrong.', 2)
+    elif not may_enroll(d, u):
+        fail('An administrator has to approve this account first.', 4)
+    else:
+        d.get('grants', {}).pop(u, None)
+    if new:
+        set_pw(d, u, new)
+    else:
+        d['users'].pop(u, None)
+    save(d)
+    audit(f'password changed for {u}')
+    finish(0)
+
+
+def op_forget(req):
+    u = user_of(req)
+    d = load()
+    if u in d['users'] and not check_pw(d, u, req.get('password') or ''):
+        fail('Wrong password.', 2)
+    d['users'].pop(u, None)
+    save(d)
+    audit(f'forgot administrator {u}')
+    finish(0)
+
+
+# ------------------------------------------------------------------ backups
+
+def installed():
+    return 'boot=live' not in open('/proc/cmdline').read()
+
+
+def du(path):
+    if not os.path.lexists(path):
+        return 0
+    r = subprocess.run(['du', '-sxb', path], capture_output=True, text=True)
+    try:
+        return int(r.stdout.split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
+def estimate():
+    st = os.statvfs('/')
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    left_out = sum(du('/' + e) for e in ('home', 'var/backups/nene', 'var/lib/nene/devcon', 'swapfile',
+                                           'var/cache/apt/archives', 'nene-recovery'))
+    system = max(0, used - left_out)
+    # zstd squashfs of a NeneOS system: a bit under half; plus headroom
+    return system, int(system * 0.5) + 300 * 1024 ** 2
+
+
+def backups():
+    out = []
+    try:
+        for n in sorted(os.listdir(BACKUP_DIR), reverse=True):
+            if n.endswith('.squashfs'):
+                out.append({'name': n, 'size': os.path.getsize(f'{BACKUP_DIR}/{n}')})
+    except OSError:
+        pass
+    return out
+
+
+def op_check(req):
+    u = user_of(req)
+    d = load()
+    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+    system, need = estimate()
+    # older backups are replaced, so their space counts as free
+    old = backups()[KEEP_BACKUPS - 1:]
+    free = shutil.disk_usage(BACKUP_DIR).free + sum(b['size'] for b in old)
+    say(json.dumps({'installed': installed(), 'enrolled': u in d['users'], 'system': system, 'need': need,
+                    'free': free, 'enough': free >= need, 'backups': backups()}))
+    finish(0)
+
+
+def take_backup(user):
+    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    name = f'system-{stamp}'
+    tmp = f'{BACKUP_DIR}/.{name}.squashfs.part'
+    cmd = ['nice', '-n', '5', 'mksquashfs', '/', tmp, '-noappend', '-one-file-system', '-comp', 'zstd',
+           '-Xcompression-level', '6', '-percentage', '-e'] + EXCLUDE
+    say('@@progress 0 Backing up the system')
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    last = -1
+    tail = []
+    for line in p.stdout:
+        line = line.strip()
+        if line.isdigit():
+            pct = int(line)
+            if pct != last:
+                last = pct
+                say(f'@@progress {pct} Backing up the system')
+        elif line:
+            tail = (tail + [line])[-5:]
+    if p.wait() != 0:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        fail('The backup failed: ' + (tail[-1] if tail else 'mksquashfs error'))
+    os.rename(tmp, f'{BACKUP_DIR}/{name}.squashfs')
+    rel = {}
+    try:
+        for l in open('/etc/nene-release'):
+            if '=' in l:
+                k, v = l.strip().split('=', 1)
+                rel[k] = v.strip('"')
+    except OSError:
+        pass
+    with open(f'{BACKUP_DIR}/{name}.json', 'w') as f:
+        json.dump({'time': time.strftime('%F %T'), 'user': user, 'version': rel.get('VERSION', ''),
+                   'reason': 'Advanced Terminal'}, f)
+    for b in backups()[KEEP_BACKUPS:]:
+        for ext in ('.squashfs', '.json'):
+            try:
+                os.unlink(f'{BACKUP_DIR}/{b["name"][:-9]}{ext}')
+            except OSError:
+                pass
+    say('@@progress 100 Backup saved')
+    return name
+
+
+def op_start(req):
+    u = user_of(req)
+    pw, pw2 = req.get('password') or '', req.get('password2') or ''
+    if not installed():
+        fail('Advanced Terminal needs an installed NeneOS (this is the live USB session).')
+    d = load()
+    if u not in d['users']:
+        fail('NeneOS doesn’t know this administrator’s password yet: sign out and sign in again, then retry.')
+    if pw != pw2:
+        fail('The two passwords don’t match.', 2)
+    if not check_pw(d, u, pw):
+        audit(f'refused Advanced Terminal for {u}: wrong password')
+        fail('Wrong password.', 2)
+    backup = None
+    if req.get('backup', True):
+        backup = take_backup(u)
+    req_data = {'user': u, 'name': str(req.get('name') or u)[:64], 'time': time.strftime('%F %T'), 'backup': backup}
+    os.makedirs(os.path.dirname(REQUEST), exist_ok=True)
+    with open(REQUEST, 'w') as f:
+        json.dump(req_data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    audit(f'Advanced Terminal requested by {u} ({req_data["name"]}); backup: {backup or "none (skipped)"}')
+    say('Restarting into Advanced Terminal…')
+    say('@@exit 0')
+    # a transient timer of systemd's own: a child of this one-request service
+    # would be killed with its cgroup as soon as the request ends
+    r = subprocess.run(['systemd-run', '--quiet', '--on-active=2', '--unit=nene-rootterm-reboot',
+                        'systemctl', 'reboot'], capture_output=True)
+    if r.returncode != 0:
+        subprocess.run(['systemctl', '--no-block', 'reboot'])
+    sys.exit(0)
+
+
+def main():
+    line = b''
+    while not line.endswith(b'\n'):
+        c = conn.recv(1)
+        if not c:
+            return
+        line += c
+        if len(line) > 16384:
+            return
+    try:
+        req = json.loads(line)
+    except ValueError:
+        fail('bad request')
+    op = req.get('op')
+    {'enroll': op_enroll, 'grant': op_grant, 'revoke': op_revoke, 'change': op_change, 'forget': op_forget,
+     'check': op_check, 'start': op_start}.get(op, lambda _r: fail(f'unknown request {op}'))(req)
+
+
+if __name__ == '__main__':
+    main()

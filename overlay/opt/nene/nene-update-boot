@@ -1,0 +1,19 @@
+#!/bin/sh
+# Run by nene-update.service in the update boot. Progress goes to the boot
+# splash; on success the machine restarts into the updated NeneOS. On failure
+# the session starts and the installer shows what happened (the old recovery
+# image is untouched, so Recovery can still restore the system).
+msg() { plymouth display-message --text="$1" 2>/dev/null || true; echo "$1"; }
+msg "Updating NeneOS…"
+/opt/nene/nene-installer apply-update 2>&1 | while IFS= read -r line; do
+    case "$line" in
+        PROGRESS*) set -- $line; shift; pct=$1; shift; msg "Updating NeneOS — $pct% · $*" ;;
+        ERROR*) echo "$line" > /run/nene-update-failed; msg "${line#ERROR }" ;;
+    esac
+done
+if [ -e /run/nene-update-failed ]; then
+    exit 0
+fi
+msg "NeneOS is up to date. Restarting…"
+sleep 2
+systemctl reboot

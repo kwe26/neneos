@@ -1,0 +1,17 @@
+# Build output: the debootstrapped system, ISOs, logs, the ATL chroot and
+# stage, download caches (all made by build.sh and scripts/)
+/rootfs/
+/out/
+
+# Built from droidwm/nene-droidwm.c by `make -C droidwm` (scripts/build-app.sh)
+/droidwm/nene-droidwm
+
+# Flutter app output is covered by app/.gitignore and app/linux/.gitignore
+
+# Editors and OS clutter
+*.swp
+*~
+.DS_Store
+.vscode/
+__pycache__/
+*.pyc

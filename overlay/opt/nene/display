@@ -1,0 +1,37 @@
+#!/bin/sh
+# Pick the screen mode for the NeneOS session.
+#   1. the mode saved from Settings (~/.config/nene/display: "OUTPUT WxH")
+#   2. in a VM: the largest mode that fits within NENE_VM_MAX_RES
+#   3. otherwise: leave the monitor's preferred mode alone
+. /etc/nene/session.conf 2>/dev/null
+saved="$HOME/.config/nene/display"
+out=$(xrandr --query 2>/dev/null | awk '/ connected primary/{print $1; exit} / connected/{print $1; exit}')
+[ -n "$out" ] || exit 0
+
+modes() {   # modes of $out, one "WxH" per line, as xrandr lists them
+    xrandr --query | awk -v o="$out" '
+        $1==o {on=1; next}
+        on && /^[^ ]/ {exit}
+        on && $1 ~ /^[0-9]+x[0-9]+$/ {print $1}'
+}
+
+if [ -r "$saved" ]; then
+    read -r sout smode < "$saved"
+    if [ "$sout" = "$out" ] && modes | grep -qx "$smode"; then
+        xrandr --output "$out" --mode "$smode" && exit 0
+    fi
+fi
+
+virt=$(systemd-detect-virt --vm 2>/dev/null || echo none)
+[ "$virt" = none ] && exit 0
+
+max=${NENE_VM_MAX_RES:-1280x800}
+mw=${max%x*}; mh=${max#*x}
+best=$(modes | awk -F x -v mw="$mw" -v mh="$mh" '
+    $1<=mw && $2<=mh && $1*$2>a {a=$1*$2; m=$0} END {print m}')
+cur=$(xrandr --query | awk -v o="$out" '$1==o {on=1; next} on && /\*/ {print $1; exit}')
+if [ -n "$best" ] && [ "$best" != "$cur" ]; then
+    echo "display: $virt VM, $out $cur -> $best"
+    xrandr --output "$out" --mode "$best"
+fi
+exit 0

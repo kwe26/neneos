@@ -1,0 +1,8 @@
+[Unit]
+Description=NeneOS installer helper (one request)
+
+[Service]
+ExecStart=/opt/nene/nene-installer --stdin
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal

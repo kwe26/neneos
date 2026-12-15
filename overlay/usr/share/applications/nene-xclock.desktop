@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=XClock
+Comment=Analog clock
+Exec=xclock
+StartupWMClass=XClock
+Categories=Utility;X11;

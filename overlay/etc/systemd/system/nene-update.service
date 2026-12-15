@@ -1,0 +1,17 @@
+# NeneOS: applies a staged update when started from the "apply update" boot
+# entry (a live boot of the new image), then restarts into the updated system.
+[Unit]
+Description=Apply NeneOS update
+ConditionKernelCommandLine=nene.update
+After=local-fs.target systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+Before=nene-kiosk.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/nene/nene-update-boot
+StandardOutput=journal+console
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=graphical.target

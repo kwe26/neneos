@@ -1,0 +1,14 @@
+[Unit]
+Description=NeneOS: start Advanced Terminal instead of the desktop (this boot only)
+DefaultDependencies=no
+After=local-fs.target
+Before=nene-kiosk.service nene-rootterm.service
+ConditionPathExists=/var/lib/nene/root-terminal.request
+
+[Service]
+Type=oneshot
+# consumed here, so the next start is the normal desktop again
+ExecStart=/bin/sh -c 'mkdir -p /run/nene && mv /var/lib/nene/root-terminal.request /run/nene/root-terminal.json'
+
+[Install]
+WantedBy=graphical.target

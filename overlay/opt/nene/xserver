@@ -1,0 +1,29 @@
+#!/bin/sh
+# X server wrapper for the NeneOS session (xinit runs it as the server).
+# Picks an X configuration that matches the GPU the kernel brought up.
+# Rootless Xorg only accepts -config names relative to /etc/X11.
+# The first DRM card. It is not always card0: the boot framebuffer
+# (simpledrm) takes card0 first and hands over to the real driver as card1.
+card=
+for c in /sys/class/drm/card[0-9] /sys/class/drm/card[0-9][0-9]; do
+    [ -e "$c/device/driver" ] && { card=$c; break; }
+done
+drv=
+[ -n "$card" ] && drv=$(basename "$(readlink -f "$card/device/driver")")
+
+if [ -n "$card" ]; then
+    case "$drv" in
+        # Virtual GPUs and firmware framebuffers: draw everything in software,
+        # without page flipping (VMware's SVGA 3D path flickers with X/GL).
+        vmwgfx|vboxvideo|hyperv_drm|hyperv_fb|qxl|cirrus*|simple-framebuffer|simpledrm|efi-framebuffer|vesa-framebuffer)
+            conf=nene-x-software.conf ;;
+        *)  conf=nene-x-kms.conf ;;
+    esac
+elif [ -e /dev/fb0 ]; then
+    conf=nene-x-fbdev.conf
+else
+    conf=nene-x-kms.conf
+fi
+
+echo "nene-xserver: ${card##*/} driver '${drv:-none}', using $conf" >&2
+exec /usr/bin/Xorg "$@" -config "$conf"

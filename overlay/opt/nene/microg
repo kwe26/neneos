@@ -1,0 +1,360 @@
+#!/usr/bin/python3 -I
+"""microg: Google Play services for Android apps, through microG.
+
+Android Translation Layer loads com.google.android.gms (and
+com.android.vending) into an app's process when the app asks for Play
+services; without them it answers with a small built-in stand-in. This
+installs microG (https://microg.org, Apache 2.0) in their place: GmsCore
+(Play services) and Companion (stands in for the Play Store's licensing and
+billing APIs).
+
+  microg status      JSON: what is installed
+  microg install     download, verify and install (progress on stdout)
+  microg remove      uninstall both
+  microg start       run microG in the background (for Cloud Messaging);
+                     the shell does this at login when microG is installed
+
+Downloads come from microG's own F-Droid repository. Its index (index-v1.jar)
+must be signed with the repository key pinned below, and each APK must match
+the SHA-256 the signed index gives for it. Runs as the kiosk user: no root.
+Output: "PROGRESS <0-100> <text>" lines, then "DONE" or "ERROR <message>".
+"""
+import base64
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+
+REPO = 'https://microg.org/fdroid/repo'
+# SHA-256 of the repository's signing certificate, as published on
+# https://microg.org/download.html
+REPO_FINGERPRINT = '9BD06727E62796C0130EB6DAB39B73157451582CBD138E86C468ACC395D14165'
+PACKAGES = [  # (package, what it is, show in Start)
+    ('com.google.android.gms', 'microG Services', True),
+    ('com.android.vending', 'microG Companion', False),
+]
+UA = {'User-Agent': 'NeneOS-microG'}
+
+HOME = os.environ.get('HOME', '/home/webos')
+BASE = os.environ.get('ANDROID_APP_DATA_DIR') or os.path.join(
+    os.environ.get('XDG_DATA_HOME') or os.path.join(HOME, '.local/share'), 'android_translation_layer')
+INSTALLED = os.path.join(BASE, '_installed_apks_')
+APPS = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.join(HOME, '.local/share'), 'applications')
+CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.join(HOME, '.cache'), 'nene', 'microg')
+
+
+class Fail(Exception):
+    pass
+
+
+def say(line):
+    try:
+        print(line, flush=True)
+    except (BrokenPipeError, OSError):
+        pass
+
+
+def progress(pct, text):
+    say(f'PROGRESS {int(pct)} {text}')
+
+
+def fetch(url, dest=None, span=None):
+    """Download url (to dest, with progress across span=(start, end, label))."""
+    req = urllib.request.Request(url, headers=UA)
+    try:
+        r = urllib.request.urlopen(req, timeout=60)
+    except OSError as e:
+        raise Fail(f'Couldn’t download from {urllib.parse.urlsplit(url).hostname} ({getattr(e, "reason", e)}). Check the internet connection.')
+    with r:
+        if dest is None:
+            return r.read(32 << 20)
+        total = int(r.headers.get('Content-Length') or 0)
+        got, last = 0, 0
+        with open(dest, 'wb') as f:
+            while True:
+                b = r.read(1 << 16)
+                if not b:
+                    break
+                f.write(b)
+                got += len(b)
+                if span and total and time.monotonic() - last > 0.3:
+                    last = time.monotonic()
+                    a, z, label = span
+                    progress(a + (z - a) * got / total, f'{label} ({got >> 20} of {total >> 20} MB)')
+    return None
+
+
+def b64digest(algo, data):
+    return base64.b64encode(hashlib.new(algo, data).digest()).decode()
+
+
+def verified_index(jar_bytes):
+    """index-v1.json from a jar signed with the pinned repository key."""
+    with tempfile.TemporaryDirectory() as tmp:
+        jar = os.path.join(tmp, 'index.jar')
+        open(jar, 'wb').write(jar_bytes)
+        z = zipfile.ZipFile(jar)
+        names = z.namelist()
+        sigs = [n for n in names if re.fullmatch(r'META-INF/[^/]+\.(RSA|DSA|EC)', n)]
+        if len(sigs) != 1:
+            raise Fail('The microG index isn’t signed.')
+        sig = sigs[0]
+        sf = sig.rsplit('.', 1)[0] + '.SF'
+        if sf not in names or 'META-INF/MANIFEST.MF' not in names or 'index-v1.json' not in names:
+            raise Fail('The microG index is incomplete.')
+        for n in (sig, sf):
+            open(os.path.join(tmp, os.path.basename(n)), 'wb').write(z.read(n))
+        sig_p, sf_p = os.path.join(tmp, os.path.basename(sig)), os.path.join(tmp, os.path.basename(sf))
+        # 1. who signed it: the certificate in the signature must be microG's
+        certs = subprocess.run(['openssl', 'pkcs7', '-inform', 'DER', '-in', sig_p, '-print_certs'],
+                               capture_output=True, text=True)
+        pems = re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', certs.stdout, re.S)
+        if len(pems) != 1:
+            raise Fail('The microG index’s signature is unusual; not installing.')
+        der = subprocess.run(['openssl', 'x509', '-outform', 'DER'], input=pems[0].encode(), capture_output=True).stdout
+        if hashlib.sha256(der).hexdigest().upper() != REPO_FINGERPRINT:
+            raise Fail('The microG index is signed by an unknown key; not installing.')
+        # 2. the signature covers the .SF file
+        r = subprocess.run(['openssl', 'cms', '-verify', '-binary', '-inform', 'DER', '-in', sig_p,
+                            '-content', sf_p, '-noverify', '-out', os.devnull], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Fail('The microG index’s signature doesn’t match; not installing.')
+        # 3. .SF -> MANIFEST.MF -> index-v1.json digests
+        sf_text = z.read(sf).decode('utf-8', 'replace')
+        manifest = z.read('META-INF/MANIFEST.MF')
+        index = z.read('index-v1.json')
+        ok_manifest = False
+        for algo, key in (('sha256', 'SHA-256-Digest-Manifest'), ('sha1', 'SHA1-Digest-Manifest')):
+            m = re.search(rf'^{key}: (\S+)', sf_text, re.M)
+            if m:
+                ok_manifest = m.group(1) == b64digest(algo, manifest)
+                break
+        if not ok_manifest:
+            raise Fail('The microG index’s manifest doesn’t match its signature.')
+        mtext = manifest.decode('utf-8', 'replace').replace('\r\n', '\n').replace('\n ', '')
+        block = re.search(r'^Name: index-v1\.json\n((?:[^\n]+\n?)*)', mtext, re.M)
+        if not block:
+            raise Fail('The microG index isn’t covered by its signature.')
+        ok_index = False
+        for algo, key in (('sha256', 'SHA-256-Digest'), ('sha1', 'SHA1-Digest')):
+            m = re.search(rf'^{key}: (\S+)', block.group(1), re.M)
+            if m:
+                ok_index = m.group(1) == b64digest(algo, index)
+                break
+        if not ok_index:
+            raise Fail('The microG index was changed after it was signed.')
+        return json.loads(index)
+
+
+def newest(index, pkg):
+    vs = index.get('packages', {}).get(pkg) or []
+    if not vs:
+        raise Fail(f'{pkg} isn’t in the microG repository.')
+    return max(vs, key=lambda v: v.get('versionCode', 0))
+
+
+def mirrors(v, name):
+    """Where to download an APK. microG attaches the same files to its GitHub
+    releases (tag "v<version>"); GitHub is usually much faster than
+    microg.org. The bytes must match the SHA-256 in the signed index whichever
+    one serves them."""
+    ver = v.get('versionName', '')
+    urls = []
+    if re.fullmatch(r'[0-9][0-9A-Za-z.\-]*', ver):
+        urls.append(f'https://github.com/microg/GmsCore/releases/download/v{ver}/{name}')
+    urls.append(f'{REPO}/{name}')
+    return urls
+
+
+def unpack_libs(apk, pkg):
+    """ATL loads a second app's native code from <data>/<package>_/lib."""
+    dest = os.path.join(BASE, pkg + '_', 'lib')
+    shutil.rmtree(dest, ignore_errors=True)
+    with zipfile.ZipFile(apk) as z:
+        libs = [n for n in z.namelist() if n.startswith('lib/x86_64/') and n.endswith('.so')]
+        if not libs:
+            return
+        os.makedirs(dest, exist_ok=True)
+        for n in libs:
+            name = os.path.basename(n)
+            if '/' in name or not name or name.startswith('.'):
+                continue
+            with z.open(n) as src, open(os.path.join(dest, name), 'wb') as out:
+                shutil.copyfileobj(src, out)
+
+
+def fix_entry(pkg, label, visible):
+    p = os.path.join(APPS, f'atl.{pkg}.desktop')
+    if not os.path.exists(p):
+        return
+    lines = [l for l in open(p).read().splitlines() if not l.startswith(('Name=', 'NoDisplay=', 'Comment='))]
+    lines.insert(1, f'Name={"microG Settings" if visible else label}')
+    lines.insert(2, 'Comment=Google Play services for Android apps (microG)')
+    if not visible:
+        lines.append('NoDisplay=true')
+    tmp = p + '.tmp'
+    open(tmp, 'w').write('\n'.join(lines) + '\n')
+    os.replace(tmp, p)
+
+
+def status():
+    out = {}
+    for pkg, label, _ in PACKAGES:
+        info = None
+        if os.path.isfile(os.path.join(INSTALLED, pkg + '.apk')):
+            try:
+                info = json.load(open(os.path.join(INSTALLED, pkg + '.microg')))
+            except (OSError, ValueError):
+                info = {'version': ''}
+        out[pkg] = info
+    say(json.dumps({'installed': all(out.values()), 'packages': out}))
+
+
+def install():
+    os.makedirs(CACHE, exist_ok=True)
+    progress(1, 'Checking microG’s repository')
+    index = verified_index(fetch(REPO + '/index-v1.jar'))
+    plan = [(pkg, label, visible, newest(index, pkg)) for pkg, label, visible in PACKAGES]
+    total = sum(v.get('size', 0) for *_, v in plan) or 1
+    done = 0
+    files = []
+    for pkg, label, visible, v in plan:
+        apk = os.path.join(CACHE, f'{pkg}-{v["versionCode"]}.apk')
+        want = (v.get('hash') or '').lower()
+        if v.get('hashType', 'sha256') != 'sha256' or not re.fullmatch(r'[0-9a-f]{64}', want):
+            raise Fail('The microG index has no usable checksum.')
+        have = None
+        if os.path.isfile(apk):
+            have = hashlib.sha256(open(apk, 'rb').read()).hexdigest()
+        if have != want:
+            a = 3 + 82 * done / total
+            z = 3 + 82 * (done + v.get('size', 0)) / total
+            name = v.get('apkName', '')
+            if not re.fullmatch(r'[A-Za-z0-9._-]+\.apk', name):
+                raise Fail('The microG index names an odd file.')
+            ok = False
+            for url in mirrors(v, name):
+                try:
+                    fetch(url, apk + '.part', (a, z, f'Downloading {label}'))
+                except Fail:
+                    continue
+                if hashlib.sha256(open(apk + '.part', 'rb').read()).hexdigest() == want:
+                    ok = True
+                    break
+            if not ok:
+                if os.path.exists(apk + '.part'):
+                    os.unlink(apk + '.part')
+                raise Fail(f'{label} didn’t download correctly. Check the internet connection and try again.')
+            os.replace(apk + '.part', apk)
+        done += v.get('size', 0)
+        files.append((pkg, label, visible, v, apk))
+    for i, (pkg, label, visible, v, apk) in enumerate(files):
+        progress(86 + 6 * i, f'Installing {label}')
+        r = subprocess.run(['/opt/nene/atl-install', apk], capture_output=True, text=True)
+        got = (r.stdout.strip().splitlines() or [''])[-1].strip()
+        if r.returncode != 0 or got != pkg:
+            raise Fail(f'{label} couldn’t be installed: {(r.stderr.strip().splitlines() or ["unknown error"])[-1]}')
+        unpack_libs(apk, pkg)
+        fix_entry(pkg, label, visible)
+        json.dump({'version': v.get('versionName', ''), 'versionCode': v.get('versionCode', 0)},
+                  open(os.path.join(INSTALLED, pkg + '.microg'), 'w'))
+    # keep only the APKs just installed
+    keep = {f[4] for f in files}
+    for f in glob.glob(os.path.join(CACHE, '*.apk')):
+        if f not in keep:
+            os.unlink(f)
+    progress(100, 'Done')
+    say('DONE')
+
+
+GMS = 'com.google.android.gms'
+
+
+def bus(*args):
+    return subprocess.run(['gdbus', 'call', '--session', *args], capture_output=True, text=True, timeout=30)
+
+
+def running(pkg):
+    r = bus('--dest', 'org.freedesktop.DBus', '--object-path', '/org/freedesktop/DBus',
+            '--method', 'org.freedesktop.DBus.NameHasOwner', pkg)
+    return 'true' in r.stdout
+
+
+def service_files():
+    """D-Bus service files for every installed app (older installs lack them)."""
+    svc = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.join(HOME, '.local/share'), 'dbus-1', 'services')
+    os.makedirs(svc, exist_ok=True)
+    for apk in glob.glob(os.path.join(INSTALLED, '*.apk')):
+        pkg = os.path.basename(apk)[:-4]
+        if not re.fullmatch(r'[A-Za-z0-9._]+', pkg):
+            continue
+        f = os.path.join(svc, pkg + '.service')
+        if not os.path.exists(f):
+            open(f, 'w').write(f'[D-BUS Service]\nName={pkg}\nExec=/opt/nene/atl-run --background {pkg}\n')
+
+
+def start():
+    if not os.path.isfile(os.path.join(INSTALLED, GMS + '.apk')):
+        say('DONE')
+        return
+    service_files()
+    if not running(GMS):
+        subprocess.Popen(['/opt/nene/atl-run', '--background', GMS], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + 240  # first start compiles microG's code
+        while not running(GMS):
+            if time.monotonic() > deadline:
+                raise Fail('microG didn’t start.')
+            time.sleep(2)
+        time.sleep(3)
+    # what Android sends at boot: microG starts Cloud Messaging on it
+    bus('--dest', GMS, '--object-path', '/' + GMS.replace('.', '/'), '--method', 'org.gtk.Actions.Activate',
+        'sendBroadcast', "[<('android.intent.action.BOOT_COMPLETED', '', '', @a{sv} {}, '')>]", '{}')
+    say('DONE')
+
+
+def remove():
+    for pkg, _, _ in PACKAGES:
+        subprocess.run(['/opt/nene/atl-uninstall', pkg], capture_output=True)
+        shutil.rmtree(os.path.join(BASE, pkg + '_'), ignore_errors=True)
+        for ext in ('microg',):
+            try:
+                os.unlink(os.path.join(INSTALLED, f'{pkg}.{ext}'))
+            except OSError:
+                pass
+    shutil.rmtree(CACHE, ignore_errors=True)
+    say('DONE')
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ''
+    try:
+        if cmd == 'status':
+            status()
+        elif cmd == 'install':
+            install()
+        elif cmd == 'remove':
+            remove()
+        elif cmd == 'start':
+            start()
+        else:
+            print(__doc__)
+            sys.exit(2)
+    except Fail as e:
+        say(f'ERROR {e}')
+        sys.exit(1)
+    except Exception as e:  # keep the UI informed
+        say(f'ERROR {type(e).__name__}: {e}')
+        sys.exit(1)
+
+
+main()

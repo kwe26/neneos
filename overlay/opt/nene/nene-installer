@@ -1,0 +1,1397 @@
+#!/usr/bin/python3 -I
+"""nene-installer: install, update and restore NeneOS (runs as root).
+
+The kiosk session reaches it through nene-installer.socket: it connects to
+/run/nene-installer.sock and sends one line, a JSON list of arguments
+("--stdin" mode); the output below comes back over the socket.
+
+  nene-installer probe
+      JSON: how this system was booted (live / recovery / update / installed),
+      firmware, the running image, disks with partitions and free space,
+      existing NeneOS installations.
+
+  nene-installer install --disk DEV --layout erase|free|partition
+                         [--part DEV] [--no-recovery] [--swap MB]
+      Live session only. Partitions (GPT on erase: BIOS boot + EFI +
+      NENE-RECOVERY + NENE-ROOT), copies the running image, installs GRUB
+      for UEFI and BIOS, and keeps a copy of the image for recovery.
+
+  nene-installer install --layout custom --plan JSON [--no-recovery] [--swap MB]
+      Advanced partitioning. JSON: {"ops": [...], "root": REF, "esp": REF,
+      "swap": REF, "formatEsp": bool}. ops run in order before anything is
+      copied:
+        {"op": "table",  "disk": DEV, "type": "gpt"|"msdos"}  new, empty table
+        {"op": "delete", "part": DEV}
+        {"op": "create", "id": "new1", "disk": DEV, "start": BYTES,
+         "end": BYTES, "fs": FS, "label": TEXT, "flag": "esp"|"bios"|""}
+        {"op": "format", "part": REF, "fs": FS, "label": TEXT}
+      FS: ext4 fat32 exfat ntfs swap none. REF: a partition's /dev path or
+      the id of a partition created earlier in the same plan. NeneOS goes on
+      "root" (formatted ext4, recovery image inside it), the boot loader on
+      "esp" (UEFI; FAT32), "swap" is used as swap space. In BIOS mode the
+      boot loader goes to the root partition's disk.
+
+  nene-installer update --root DEV
+      Live/recovery session: apply the running image to an installed
+      NeneOS, keeping people's files and settings; refreshes recovery.
+
+  nene-installer restore --root DEV --mode keep|erase
+      Recovery session: put the recovery image back (keep = keep /home).
+
+  nene-installer restore-backup --root DEV --backup NAME.squashfs
+      Recovery session: put the system back as it was in a backup taken
+      before an Advanced Terminal session (keeps /home).
+
+  nene-installer stage-update ISO
+      Installed system: put a newer NeneOS ISO's image next to the
+      recovery image and make the next boot apply it.
+
+  nene-installer apply-update
+      Run by nene-update.service when booted into the update entry.
+
+  nene-installer reboot-recovery
+      Installed system: make the next boot start recovery.
+
+Progress goes to stdout as "PROGRESS <0-100> <text>", the end as "DONE ..."
+or "ERROR <message>". Everything is logged to /var/log/nene-installer.log.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid as uuidlib
+
+LOG = '/var/log/nene-installer.log'
+TARGET = '/mnt/nene-target'
+REC_MNT = '/mnt/nene-recovery'
+ESP_TYPE = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+BIOS_TYPE = '21686148-6449-6e6f-744e-656564454649'
+CMDLINE_BASE = 'quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0'
+
+# Kept on update: people's files and the machine's own settings.
+KEEP_UPDATE = [
+    '/home/', '/root/', '/etc/fstab', '/etc/machine-id', '/etc/hostname', '/etc/hosts',
+    '/etc/NetworkManager/system-connections/', '/var/lib/NetworkManager/', '/var/lib/flatpak/',
+    '/var/lib/bluetooth/', '/var/lib/systemd/random-seed', '/var/log/', '/etc/localtime',
+    '/etc/timezone', '/etc/nene/install.json', '/swapfile', '/nene-recovery/', '/boot/efi/',
+    '/boot/grub/', '/boot/vmlinuz*', '/boot/initrd.img*', '/lost+found/',
+]
+# Kept on restore ("keep my files"): files and what the disk layout needs.
+KEEP_RESTORE = [
+    '/home/', '/etc/fstab', '/etc/machine-id', '/etc/nene/install.json', '/swapfile',
+    '/nene-recovery/', '/boot/efi/', '/boot/grub/', '/boot/vmlinuz*', '/boot/initrd.img*', '/lost+found/',
+]
+# Kept on restore ("erase everything") when the image lives on the root fs.
+KEEP_ERASE = ['/etc/fstab', '/etc/nene/install.json', '/swapfile', '/nene-recovery/', '/boot/efi/',
+              '/boot/grub/', '/boot/vmlinuz*', '/boot/initrd.img*', '/lost+found/']
+
+
+# ---------------------------------------------------------------- output
+
+def log(msg):
+    try:
+        with open(LOG, 'a') as f:
+            f.write(time.strftime('%F %T ') + msg + '\n')
+    except OSError:
+        pass
+
+
+def say(kind, text=''):
+    log(f'{kind} {text}')
+    try:
+        print(f'{kind} {text}'.rstrip(), flush=True)
+    except (BrokenPipeError, OSError):
+        pass  # the window went away: keep going, the log has it
+
+
+def progress(pct, text):
+    say('PROGRESS', f'{int(pct)} {text}')
+
+
+class Fail(Exception):
+    pass
+
+
+def run(cmd, check=True, capture=True, input=None):
+    log('$ ' + ' '.join(cmd))
+    r = subprocess.run(cmd, capture_output=capture, text=True, input=input)
+    if capture:
+        if r.stdout.strip():
+            log(r.stdout.strip()[-4000:])
+        if r.stderr.strip():
+            log(r.stderr.strip()[-4000:])
+    if check and r.returncode != 0:
+        err = (r.stderr or r.stdout or '').strip().splitlines()
+        raise Fail(f'{os.path.basename(cmd[0])} failed: {err[-1] if err else "exit " + str(r.returncode)}')
+    return r
+
+
+def out(cmd):
+    return run(cmd).stdout.strip()
+
+
+# ---------------------------------------------------------------- system state
+
+def cmdline():
+    try:
+        return open('/proc/cmdline').read()
+    except OSError:
+        return ''
+
+
+def cmdarg(name):
+    m = re.search(r'(?:^|\s)' + re.escape(name) + r'=(\S+)', cmdline())
+    return m.group(1) if m else None
+
+
+def boot_mode():
+    c = cmdline()
+    if 'boot=live' not in c:
+        return 'installed'
+    if 'nene.update' in c:
+        return 'update'
+    if 'nene.recovery' in c:
+        return 'recovery'
+    return 'live'
+
+
+def is_efi():
+    return os.path.isdir('/sys/firmware/efi')
+
+
+def read_release(root=''):
+    """KEY=VALUE from <root>/etc/nene-release (VERSION, BUILD, ...)."""
+    info = {}
+    try:
+        for line in open(root + '/etc/nene-release'):
+            if '=' in line:
+                k, v = line.strip().split('=', 1)
+                info[k] = v.strip('"')
+    except OSError:
+        pass
+    return info
+
+
+def live_source():
+    """The running image: its mounted root, and the dir holding the squashfs,
+    vmlinuz and initrd.img on the boot medium."""
+    medium = '/run/live/medium'
+    path = (cmdarg('live-media-path') or '/live').strip('/')
+    d = os.path.join(medium, path)
+    rootfs = None
+    base = '/run/live/rootfs'
+    if os.path.isdir(base):
+        for n in sorted(os.listdir(base)):
+            p = os.path.join(base, n)
+            if n.endswith('.squashfs') and os.path.ismount(p):
+                rootfs = p
+                break
+    if not rootfs or not os.path.isfile(os.path.join(d, 'filesystem.squashfs')):
+        raise Fail('The running NeneOS image wasn’t found (is this a live session?)')
+    return {'rootfs': rootfs, 'dir': d, 'medium': medium}
+
+
+def image_sizes(src):
+    sq = os.path.getsize(os.path.join(src['dir'], 'filesystem.squashfs'))
+    k = os.path.getsize(os.path.join(src['dir'], 'vmlinuz'))
+    i = os.path.getsize(os.path.join(src['dir'], 'initrd.img'))
+    st = os.statvfs(src['rootfs'])
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    if used <= 0:
+        used = sq * 3
+    return {'image': sq + k + i, 'rootfs': used}
+
+
+MiB = 1 << 20
+GiB = 1 << 30
+
+
+def needed_root(sizes):
+    return int(sizes['rootfs'] * 1.15) + 2 * GiB  # room to start using it
+
+
+def recovery_size(sizes):
+    # one image + room to stage an update next to it
+    return ((2 * sizes['image'] + 384 * MiB) // MiB + 1) * MiB
+
+
+def medium_disk():
+    try:
+        src = out(['findmnt', '-no', 'SOURCE', '/run/live/medium'])
+    except Fail:
+        return None
+    try:
+        pk = out(['lsblk', '-no', 'PKNAME', src]).splitlines()
+        return '/dev/' + pk[0] if pk and pk[0] else src
+    except Fail:
+        return src
+
+
+def lsblk():
+    r = run(['lsblk', '-J', '-b', '-o',
+             'NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,UUID,PARTTYPE,PARTN,MOUNTPOINTS,RM,HOTPLUG,TRAN,MODEL,PTTYPE,RO,START'])
+    return json.loads(r.stdout)['blockdevices']
+
+
+def free_regions(disk):
+    """Unpartitioned areas of at least 16 MiB: [(start, end) bytes]."""
+    r = run(['parted', '-m', '-s', disk, 'unit', 'B', 'print', 'free'], check=False)
+    regs = []
+    for line in r.stdout.splitlines():
+        f = line.rstrip(';').split(':')
+        if len(f) >= 5 and f[4] == 'free':
+            s, e = int(f[1].rstrip('B')), int(f[2].rstrip('B'))
+            if e - s >= 16 * MiB:
+                regs.append((s, e))
+    return regs
+
+
+def part_dev(disk, n):
+    return f'{disk}p{n}' if disk[-1].isdigit() else f'{disk}{n}'
+
+
+def find_installs(devs):
+    """Partitions holding a NeneOS installation (label NENE-ROOT)."""
+    found = []
+    for d in devs:
+        for p in d.get('children') or []:
+            if p.get('label') != 'NENE-ROOT' or p.get('fstype') != 'ext4':
+                continue
+            mnt = f'/mnt/nene-probe-{p["name"]}'
+            os.makedirs(mnt, exist_ok=True)
+            mps = [m for m in (p.get('mountpoints') or []) if m]
+            root = mps[0] if mps else None
+            mounted_here = False
+            if not root:
+                if run(['mount', '-o', 'ro', p['path'], mnt], check=False).returncode != 0:
+                    continue
+                root, mounted_here = mnt, True
+            try:
+                rel = read_release(root)
+                try:
+                    inst = json.load(open(root + '/etc/nene/install.json'))
+                except (OSError, ValueError):
+                    inst = {}
+                found.append({'root': p['path'], 'disk': d['path'], 'version': rel.get('VERSION', '?'),
+                              'build': rel.get('BUILD', ''), 'install': inst, 'backups': list_backups(root)})
+            finally:
+                if mounted_here:
+                    run(['umount', mnt], check=False)
+                    try:
+                        os.rmdir(mnt)
+                    except OSError:
+                        pass
+    return found
+
+
+BACKUP_DIR = '/var/backups/nene'
+
+
+def list_backups(root=''):
+    """System backups taken before Advanced Terminal sessions (newest first)."""
+    d = root + BACKUP_DIR
+    out_ = []
+    try:
+        names = sorted((n for n in os.listdir(d) if n.endswith('.squashfs')), reverse=True)
+    except OSError:
+        return out_
+    for n in names:
+        try:
+            meta = json.load(open(f'{d}/{n[:-9]}.json'))
+        except (OSError, ValueError):
+            meta = {}
+        out_.append({'name': n, 'size': os.path.getsize(f'{d}/{n}'), 'time': meta.get('time', ''),
+                     'user': meta.get('user', ''), 'version': meta.get('version', '')})
+    return out_
+
+
+def do_restore_backup(args):
+    """Recovery session: put the system files back as they were in a backup
+    taken before an Advanced Terminal session. People's files (/home), the
+    backups, containers and logs are kept."""
+    guard_live(('recovery', 'live'))
+    root_dev, name = args['root'], args.get('backup', '')
+    if not re.match(r'^[\w.-]+\.squashfs$', name):
+        raise Fail('No backup chosen.')
+    umount_all(TARGET)
+    bmnt = '/mnt/nene-backup'
+    try:
+        progress(2, 'Checking the installation')
+        inst = target_install(root_dev)
+        sq = f'{TARGET}{BACKUP_DIR}/{name}'
+        if not os.path.exists(sq):
+            raise Fail('That backup isn’t there any more.')
+        os.makedirs(bmnt, exist_ok=True)
+        run(['mount', '-o', 'loop,ro', sq, bmnt])
+        keep = KEEP_RESTORE + ['/var/backups/nene/', '/var/lib/nene/devcon/', '/var/log/']
+        rsync(bmnt, TARGET, 5, 80, 'Restoring the backup', delete=True, excludes=keep)
+        inst.update({'restoredBackup': name, 'restored': time.strftime('%F %T')})
+        save_install(TARGET, inst)
+        progress(88, 'Repairing the boot loader')
+        refresh_grub(inst)
+        try:
+            install_grub(TARGET, inst, removable=False)
+        except Fail as e:
+            log(f'grub-install during backup restore: {e}')
+        run(['sync'])
+    finally:
+        umount_all(bmnt)
+        umount_all(REC_MNT)
+        umount_all(TARGET)
+    progress(100, 'Done')
+    say('DONE', root_dev)
+
+
+def probe():
+    mode = boot_mode()
+    res = {'mode': mode, 'efi': is_efi(), 'running': read_release()}
+    src = None
+    if mode != 'installed':
+        try:
+            src = live_source()
+            sizes = image_sizes(src)
+            res['image'] = {**sizes, 'neededRoot': needed_root(sizes), 'recoverySize': recovery_size(sizes)}
+        except Fail as e:
+            res['imageError'] = str(e)
+    else:
+        try:
+            res['install'] = json.load(open('/etc/nene/install.json'))
+        except (OSError, ValueError):
+            res['install'] = None
+        res['staged'] = staged_info()
+    mdisk = medium_disk() if mode != 'installed' else None
+    devs = [d for d in lsblk() if d.get('type') == 'disk' and not d['name'].startswith(('loop', 'zram', 'sr', 'ram', 'fd'))]
+    disks = []
+    for d in devs:
+        parts = []
+        for p in d.get('children') or []:
+            if p.get('type') != 'part':
+                continue
+            parts.append({
+                'path': p['path'], 'n': p.get('partn'), 'size': p.get('size') or 0, 'start': p.get('start') or 0,
+                'fstype': p.get('fstype') or '', 'label': p.get('label') or p.get('partlabel') or '',
+                'parttype': (p.get('parttype') or '').lower(), 'mounted': any(p.get('mountpoints') or []),
+            })
+        disks.append({
+            'path': d['path'], 'size': d.get('size') or 0, 'model': (d.get('model') or '').strip(),
+            'tran': d.get('tran') or '', 'removable': bool(d.get('rm') or d.get('hotplug')),
+            'pttype': d.get('pttype') or '', 'readonly': bool(d.get('ro')),
+            'bootMedium': mdisk == d['path'], 'parts': parts, 'free': free_regions(d['path']),
+            'sector': int(open(f'/sys/block/{d["name"]}/queue/logical_block_size').read()),
+        })
+    res['disks'] = disks
+    res['installs'] = find_installs(devs) if mode != 'installed' else []
+    try:
+        print(json.dumps(res), flush=True)
+    except (BrokenPipeError, OSError):
+        pass
+
+
+# ---------------------------------------------------------------- helpers for writing a system
+
+def settle():
+    run(['udevadm', 'settle'], check=False)
+    time.sleep(1)
+
+
+def parts_of(disk):
+    devs = [d for d in lsblk() if d['path'] == disk]
+    return {p['path']: p for p in (devs[0].get('children') or [])} if devs else {}
+
+
+def uuid_of(dev):
+    return out(['blkid', '-s', 'UUID', '-o', 'value', dev])
+
+
+def mount(dev, where, opts=None):
+    os.makedirs(where, exist_ok=True)
+    run(['mount'] + (['-o', opts] if opts else []) + [dev, where])
+
+
+def umount_all(where):
+    run(['umount', '-R', where], check=False)
+
+
+def bind_system(root):
+    for m in ('dev', 'proc', 'sys', 'run'):
+        os.makedirs(f'{root}/{m}', exist_ok=True)
+        run(['mount', '--rbind', f'/{m}', f'{root}/{m}'])
+        run(['mount', '--make-rslave', f'{root}/{m}'], check=False)
+
+
+def rsync(src, dst, base, span, label, delete=False, excludes=()):
+    """Copy with progress mapped onto [base, base+span]."""
+    cmd = ['rsync', '-aHAX', '--numeric-ids', '--info=progress2', '--no-inc-recursive', '--one-file-system']
+    if delete:
+        cmd.append('--delete')
+    for e in excludes:
+        cmd += ['--exclude', e]
+    cmd += [src.rstrip('/') + '/', dst.rstrip('/') + '/']
+    log('$ ' + ' '.join(cmd))
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    buf, last = b'', -1
+    while True:
+        ch = p.stdout.read(256)
+        if not ch:
+            break
+        buf += ch
+        parts = re.split(rb'[\r\n]', buf)
+        buf = parts[-1]
+        for line in parts[:-1]:
+            m = re.search(rb'\s(\d{1,3})%\s', line)
+            if m:
+                pct = int(m.group(1))
+                if pct != last:
+                    last = pct
+                    progress(base + span * pct / 100, label)
+    err = p.stderr.read().decode(errors='replace')
+    if p.wait() not in (0, 24):  # 24: files vanished during copy
+        log(err[-4000:])
+        raise Fail('Copying files failed: ' + (err.strip().splitlines() or ['?'])[-1])
+
+
+def copy_file(src, dst, base=None, span=0, label=''):
+    total = os.path.getsize(src)
+    done = 0
+    with open(src, 'rb') as fi, open(dst + '.part', 'wb') as fo:
+        while True:
+            b = fi.read(8 * MiB)
+            if not b:
+                break
+            fo.write(b)
+            done += len(b)
+            if base is not None and total:
+                progress(base + span * done / total, label)
+        fo.flush()
+        os.fsync(fo.fileno())
+    os.replace(dst + '.part', dst)
+
+
+def kernel_version(root):
+    mods = sorted(os.listdir(f'{root}/lib/modules'), key=lambda v: [int(x) if x.isdigit() else x for x in re.split(r'[.-]', v)])
+    if not mods:
+        raise Fail('No kernel modules in the image')
+    return mods[-1]
+
+
+def install_kernel(root, imgdir):
+    """vmlinuz + initrd.img from the image dir into <root>/boot, with the
+    /boot/vmlinuz and /boot/initrd.img links GRUB uses."""
+    kver = kernel_version(root)
+    boot = f'{root}/boot'
+    os.makedirs(boot, exist_ok=True)
+    for name in os.listdir(boot):
+        if re.match(r'(vmlinuz|initrd\.img)-', name) and not name.endswith(kver):
+            os.remove(os.path.join(boot, name))  # old kernels from before an update
+    copy_file(f'{imgdir}/vmlinuz', f'{boot}/vmlinuz-{kver}')
+    copy_file(f'{imgdir}/initrd.img', f'{boot}/initrd.img-{kver}')
+    for link, name in (('vmlinuz', f'vmlinuz-{kver}'), ('initrd.img', f'initrd.img-{kver}')):
+        p = f'{boot}/{link}'
+        if os.path.lexists(p):
+            os.remove(p)
+        os.symlink(name, p)
+    return kver
+
+
+def write_fstab(root, root_uuid, esp_uuid, swap, swap_uuid=None):
+    lines = ['# NeneOS (written by the installer)',
+             f'UUID={root_uuid}  /  ext4  errors=remount-ro  0  1']
+    if esp_uuid:
+        lines.append(f'UUID={esp_uuid}  /boot/efi  vfat  umask=0077  0  1')
+    if swap:
+        lines.append('/swapfile  none  swap  sw  0  0')
+    if swap_uuid:
+        lines.append(f'UUID={swap_uuid}  none  swap  sw  0  0')
+    open(f'{root}/etc/fstab', 'w').write('\n'.join(lines) + '\n')
+
+
+def make_swap(root, mb):
+    p = f'{root}/swapfile'
+    if os.path.exists(p):
+        return
+    run(['fallocate', '-l', f'{mb}M', p])
+    os.chmod(p, 0o600)
+    run(['mkswap', p])
+
+
+def save_install(root, inst):
+    os.makedirs(f'{root}/etc/nene', exist_ok=True)
+    json.dump(inst, open(f'{root}/etc/nene/install.json', 'w'), indent=2)
+
+
+def copy_image(src_dir, dest_dir, base, span):
+    """The image (squashfs, kernel, initrd, release, GRUB theme) for recovery."""
+    os.makedirs(dest_dir, exist_ok=True)
+    total = sum(os.path.getsize(f'{src_dir}/{n}') for n in ('filesystem.squashfs', 'vmlinuz', 'initrd.img'))
+    done = 0
+    for n in ('vmlinuz', 'initrd.img', 'filesystem.squashfs'):
+        sz = os.path.getsize(f'{src_dir}/{n}')
+        copy_file(f'{src_dir}/{n}', f'{dest_dir}/{n}', base + span * done / total, span * sz / total, 'Saving the recovery image')
+        done += sz
+    for extra in ('nene-release',):
+        if os.path.exists(f'{src_dir}/{extra}'):
+            shutil.copy2(f'{src_dir}/{extra}', f'{dest_dir}/{extra}')
+
+
+def theme_source():
+    for d in ('/run/live/medium/boot/grub/themes/nene', '/run/live/medium/nene/grub-theme',
+              '/run/live/medium/nene-recovery/grub-theme', '/boot/grub/themes/nene'):
+        if os.path.isfile(f'{d}/theme.txt'):
+            return d
+    return None
+
+
+def write_grub_cfg(root, inst):
+    """grub.cfg for an installed NeneOS: the system, recovery, a one-shot
+    update entry (used when an update is staged), Windows if found."""
+    rel = read_release(root)
+    ver = rel.get('VERSION', '')
+    ru = inst['root_uuid']
+    rec = inst.get('recovery')
+    th = theme_source()
+    dst = f'{root}/boot/grub/themes/nene'
+    if th and not same_image(th, dst):
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(th, dst)
+    cfg = [f'''# NeneOS {ver} (written by nene-installer; rewritten on update)
+set default=0
+set timeout=3
+set timeout_style=menu
+load_env
+if [ "${{next_entry}}" ] ; then
+    set default="${{next_entry}}"
+    set next_entry=
+    save_env next_entry
+    set timeout=0
+fi
+
+insmod all_video
+insmod gfxterm
+insmod png
+insmod font
+insmod part_gpt
+insmod part_msdos
+insmod ext2
+search --no-floppy --fs-uuid --set=root {ru}
+if loadfont /boot/grub/fonts/unicode.pf2 ; then
+    set gfxmode=1280x800,1280x720,1366x768,1024x768,auto
+    set gfxpayload=keep
+    terminal_output gfxterm
+    if [ -f /boot/grub/themes/nene/theme.txt ] ; then
+        set theme=/boot/grub/themes/nene/theme.txt
+        export theme
+    fi
+fi
+
+menuentry "NeneOS {ver}" --class neneos --id nene {{
+    search --no-floppy --fs-uuid --set=root {ru}
+    linux /boot/vmlinuz root=UUID={ru} ro {CMDLINE_BASE}
+    initrd /boot/initrd.img
+}}
+menuentry "NeneOS {ver} (safe graphics)" --class neneos --id nene-safe {{
+    search --no-floppy --fs-uuid --set=root {ru}
+    linux /boot/vmlinuz root=UUID={ru} ro {CMDLINE_BASE} nomodeset
+    initrd /boot/initrd.img
+}}''']
+    if rec:
+        p = rec['path']
+        live = f'boot=live live-media=/dev/disk/by-uuid/{rec["uuid"]}'
+        cfg.append(f'''menuentry "NeneOS Recovery (repair or restore)" --class neneos --id nene-recovery {{
+    search --no-floppy --fs-uuid --set=root {rec["uuid"]}
+    linux {p}/vmlinuz {live} live-media-path={p} nene.recovery nene.root={ru} {CMDLINE_BASE}
+    initrd {p}/initrd.img
+}}
+search --no-floppy --fs-uuid --set=nenerec {rec["uuid"]}
+if [ -f (${{nenerec}}){p}/update/vmlinuz ] ; then
+    menuentry "NeneOS (apply update)" --class neneos --id nene-update {{
+        search --no-floppy --fs-uuid --set=root {rec["uuid"]}
+        linux {p}/update/vmlinuz {live} live-media-path={p}/update nene.update nene.root={ru} {CMDLINE_BASE}
+        initrd {p}/update/initrd.img
+    }}
+fi''')
+    if inst.get('efi'):
+        cfg.append('''if [ "${grub_platform}" = "efi" ] ; then
+    search --no-floppy --file --set=winesp /EFI/Microsoft/Boot/bootmgfw.efi
+    if [ "${winesp}" ] ; then
+        menuentry "Windows" --class windows {
+            search --no-floppy --file --set=root /EFI/Microsoft/Boot/bootmgfw.efi
+            chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+        }
+    fi
+    menuentry "UEFI Firmware Settings" { fwsetup }
+fi''')
+    cfg.append('menuentry "Reboot" { reboot }\nmenuentry "Power off" { halt }\n')
+    os.makedirs(f'{root}/boot/grub', exist_ok=True)
+    open(f'{root}/boot/grub/grub.cfg', 'w').write('\n'.join(cfg))
+    env = f'{root}/boot/grub/grubenv'
+    if not os.path.exists(env):
+        run(['grub-editenv', env, 'create'])
+
+
+def install_grub(root, inst, removable):
+    if inst.get('efi'):
+        if not os.path.ismount('/sys/firmware/efi/efivars'):
+            run(['mount', '-t', 'efivarfs', 'efivarfs', '/sys/firmware/efi/efivars'], check=False)
+        r = run(['chroot', root, 'grub-install', '--target=x86_64-efi', '--efi-directory=/boot/efi',
+                 '--bootloader-id=NeneOS', '--recheck'], check=False)
+        if r.returncode != 0:  # no NVRAM access: the fallback path still boots
+            run(['chroot', root, 'grub-install', '--target=x86_64-efi', '--efi-directory=/boot/efi',
+                 '--bootloader-id=NeneOS', '--no-nvram', '--recheck'])
+        if removable:
+            run(['chroot', root, 'grub-install', '--target=x86_64-efi', '--efi-directory=/boot/efi',
+                 '--removable', '--no-nvram', '--recheck'])
+    if inst.get('bios_disk'):
+        run(['chroot', root, 'grub-install', '--target=i386-pc', '--recheck', inst['bios_disk']])
+
+
+def finish_system(root, inst, src, base):
+    """After the files are in place: kernel, fstab, recovery copy, GRUB."""
+    progress(base, 'Installing the kernel')
+    install_kernel(root, src['dir'])
+    write_fstab(root, inst['root_uuid'], inst.get('esp_uuid'), inst.get('swap_mb', 0) > 0, inst.get('swap_uuid'))
+    if inst.get('swap_mb'):
+        progress(base + 1, 'Creating swap space')
+        make_swap(root, inst['swap_mb'])
+    # fresh identity for this machine
+    open(f'{root}/etc/machine-id', 'w').close()
+    rel = read_release(root)
+    inst.update({'version': rel.get('VERSION', ''), 'build': rel.get('BUILD', '')})
+    save_install(root, inst)
+
+
+# ---------------------------------------------------------------- advanced partitioning
+
+FS_TOOLS = {
+    'ext4': lambda dev, label: ['mkfs.ext4', '-F', '-q'] + (['-L', label[:16]] if label else []) + [dev],
+    'fat32': lambda dev, label: ['mkfs.vfat', '-F', '32'] + (['-n', label[:11].upper()] if label else []) + [dev],
+    'exfat': lambda dev, label: ['mkfs.exfat'] + (['-L', label[:15]] if label else []) + [dev],
+    'ntfs': lambda dev, label: ['mkfs.ntfs', '-Q', '-F'] + (['-L', label[:32]] if label else []) + [dev],
+    'swap': lambda dev, label: ['mkswap'] + (['-L', label[:15]] if label else []) + [dev],
+}
+GPT_CODES = {'esp': 'ef00', 'bios': 'ef02', 'swap': '8200', 'ext4': '8300', 'none': '8300',
+             'fat32': '0700', 'exfat': '0700', 'ntfs': '0700'}
+REF_RE = re.compile(r'^(/dev/[A-Za-z0-9_.-]+|new[0-9]{1,3})$')
+
+
+def format_part(dev, fs, label=''):
+    if label and not re.fullmatch(r"[A-Za-z0-9 _.+-]{0,32}", label):
+        raise Fail(f'“{label}” can’t be used as a name: use letters, numbers, spaces and . _ - +')
+    run(['wipefs', '-a', dev], check=False)
+    if fs == 'none':
+        return
+    if fs not in FS_TOOLS:
+        raise Fail(f'Unknown file system “{fs}”.')
+    run(FS_TOOLS[fs](dev, label))
+
+
+def disk_of(part):
+    pk = out(['lsblk', '-no', 'PKNAME', part]).splitlines()
+    if not pk or not pk[0].strip():
+        raise Fail(f'{part} isn’t a partition.')
+    return '/dev/' + pk[0].strip()
+
+
+def apply_plan(plan, mdisk):
+    """Run a custom plan's operations; returns {ref: device} for its
+    partitions, and the set of partitions it created or formatted."""
+    ops = plan.get('ops') or []
+    if not isinstance(ops, list) or len(ops) > 64:
+        raise Fail('bad plan')
+    disks = {d['path']: d for d in lsblk() if d.get('type') == 'disk'}
+    ids, fresh = {}, set()
+
+    def resolve(ref):
+        if not isinstance(ref, str) or not REF_RE.match(ref):
+            raise Fail('bad plan reference')
+        if ref.startswith('new'):
+            if ref not in ids:
+                raise Fail(f'bad plan: {ref} used before it is created')
+            return ids[ref]
+        return ref
+
+    def check_disk(disk):
+        if disk not in disks:
+            raise Fail(f'{disk} isn’t a disk.')
+        if disk == mdisk:
+            raise Fail('That’s the disk NeneOS is running from. Choose another disk.')
+        if disks[disk].get('ro'):
+            raise Fail(f'{disk} is read-only.')
+
+    # unmount everything on the disks the plan touches or installs to
+    touched = set()
+    for op in ops:
+        if not isinstance(op, dict):
+            raise Fail('bad plan')
+        if op.get('disk'):
+            touched.add(op['disk'])
+        elif isinstance(op.get('part'), str) and op['part'].startswith('/dev/'):
+            touched.add(disk_of(op['part']))
+    for ref in (plan.get('root'), plan.get('esp'), plan.get('swap')):
+        if isinstance(ref, str) and ref.startswith('/dev/'):
+            touched.add(disk_of(ref))
+    for disk in touched:
+        check_disk(disk)
+        for p in parts_of(disk).values():
+            if any(p.get('mountpoints') or []):
+                run(['umount', p['path']], check=False)
+    run(['swapoff', '-a'], check=False)
+
+    n_ops = max(1, len(ops))
+    for i, op in enumerate(ops):
+        kind = op.get('op')
+        progress(1 + 4 * i // n_ops, 'Changing partitions')
+        if kind == 'table':
+            disk = op.get('disk')
+            check_disk(disk)
+            typ = op.get('type')
+            if typ not in ('gpt', 'msdos'):
+                raise Fail('bad plan: table type')
+            run(['wipefs', '-a', disk], check=False)
+            run(['sgdisk', '--zap-all', disk], check=False)
+            run(['parted', '-s', disk, 'mklabel', typ])
+        elif kind == 'delete':
+            part = resolve(op.get('part'))
+            disk = disk_of(part)
+            check_disk(disk)
+            n = out(['lsblk', '-no', 'PARTN', part]).strip()
+            if not n.isdigit():
+                raise Fail(f'{part} isn’t a partition.')
+            run(['wipefs', '-a', part], check=False)
+            run(['parted', '-s', disk, 'rm', n])
+        elif kind == 'create':
+            disk = op.get('disk')
+            check_disk(disk)
+            ref = op.get('id')
+            if not isinstance(ref, str) or not re.fullmatch(r'new[0-9]{1,3}', ref) or ref in ids:
+                raise Fail('bad plan: partition id')
+            fs = op.get('fs') or 'none'
+            flag = op.get('flag') or ''
+            if fs not in FS_TOOLS and fs != 'none':
+                raise Fail(f'Unknown file system “{fs}”.')
+            if flag not in ('', 'esp', 'bios'):
+                raise Fail('bad plan: flag')
+            sector = int(open(f'/sys/block/{os.path.basename(disk)}/queue/logical_block_size').read())
+            start, end = int(op.get('start')), int(op.get('end'))
+            start = (start + MiB - 1) // MiB * MiB  # 1 MiB alignment
+            if end - start < MiB:
+                raise Fail('A new partition is too small.')
+            settle()
+            pt = (out(['lsblk', '-dno', 'PTTYPE', disk]) or '').strip()
+            before = set(parts_of(disk))
+            first, last = start // sector, end // sector - 1
+            if pt == 'gpt':
+                code = GPT_CODES[flag or fs]
+                name = (op.get('label') or {'esp': 'EFI system', 'bios': 'BIOS boot'}.get(flag, 'Linux'))[:36]
+                run(['sgdisk', '-n', f'0:{first}:{last}', '-t', f'0:{code}', '-c', f'0:{name}', disk])
+            elif pt == 'dos':
+                if flag == 'bios':
+                    raise Fail('“BIOS boot” partitions are for GPT disks; MBR disks don’t need one.')
+                hint = {'fat32': 'fat32', 'exfat': 'ntfs', 'ntfs': 'ntfs', 'swap': 'linux-swap', 'ext4': 'ext4'}.get(fs, 'ext4')
+                r = run(['parted', '-s', '-a', 'none', disk, 'unit', 's', 'mkpart', 'primary', hint, str(first), str(last)], check=False)
+                if r.returncode != 0:
+                    raise Fail('Couldn’t create the partition. MBR disks hold at most four partitions; '
+                               'use a GPT partition table for more.')
+            else:
+                raise Fail(f'{disk} has no partition table. Create one first.')
+            run(['partprobe', disk], check=False)
+            settle()
+            new = [p for path, p in parts_of(disk).items() if path not in before]
+            if len(new) != 1:
+                raise Fail('The new partition didn’t show up; try again after a restart.')
+            dev = new[0]['path']
+            if pt == 'dos' and flag == 'esp':
+                run(['parted', '-s', disk, 'set', str(new[0].get('partn')), 'esp', 'on'])
+            ids[ref] = dev
+            if fs != 'none':
+                format_part(dev, fs, op.get('label') or '')
+            fresh.add(dev)
+        elif kind == 'format':
+            part = resolve(op.get('part'))
+            check_disk(disk_of(part))
+            format_part(part, op.get('fs') or 'none', op.get('label') or '')
+            fresh.add(part)
+        else:
+            raise Fail('bad plan: unknown operation')
+    settle()
+    return ids, fresh, resolve
+
+
+def custom_layout(args, sizes, recovery, swap, efi, mdisk):
+    try:
+        plan = json.loads(args.get('plan') or '')
+        assert isinstance(plan, dict)
+    except (ValueError, AssertionError):
+        raise Fail('bad plan')
+    ids, fresh, resolve = apply_plan(plan, mdisk)
+    if not plan.get('root'):
+        raise Fail('Choose the partition to install NeneOS on.')
+    root_dev = resolve(plan['root'])
+    disk = disk_of(root_dev)
+    size = int(out(['lsblk', '-bdno', 'SIZE', root_dev]))
+    need = needed_root(sizes) + swap * MiB + (sizes['image'] if recovery else 0)
+    if size < need:
+        raise Fail(f'The NeneOS partition is too small: it needs {need / GiB:.1f} GB.')
+    esp_dev = bios_disk = None
+    created_esp = False
+    if efi:
+        if not plan.get('esp'):
+            raise Fail('This PC starts in UEFI mode: choose an EFI system partition for the boot loader.')
+        esp_dev = resolve(plan['esp'])
+        if esp_dev == root_dev:
+            raise Fail('The EFI system partition can’t be the NeneOS partition.')
+        if plan.get('formatEsp') and esp_dev not in fresh:
+            format_part(esp_dev, 'fat32', 'NENE-EFI')
+            fresh.add(esp_dev)
+        settle()
+        if (out(['blkid', '-s', 'TYPE', '-o', 'value', esp_dev]) or '').strip() != 'vfat':
+            raise Fail(f'{esp_dev} isn’t FAT32: format it as FAT32 to use it as the EFI system partition.')
+        created_esp = esp_dev in fresh
+    else:
+        bios_disk = disk
+        pt = (out(['lsblk', '-dno', 'PTTYPE', disk]) or '').strip()
+        if pt == 'gpt' and not any((p.get('parttype') or '').lower() == BIOS_TYPE for p in parts_of(disk).values()):
+            raise Fail(f'This PC starts in BIOS mode and {disk} is GPT: it needs a 1 MB “BIOS boot” partition.')
+    swap_dev = resolve(plan['swap']) if plan.get('swap') else None
+    if swap_dev:
+        if swap_dev in (root_dev, esp_dev):
+            raise Fail('The swap partition must be a partition of its own.')
+        if (out(['blkid', '-s', 'TYPE', '-o', 'value', swap_dev]) or '').strip() != 'swap':
+            format_part(swap_dev, 'swap')
+    return disk, root_dev, esp_dev, created_esp, bios_disk, swap_dev
+
+
+# ---------------------------------------------------------------- install
+
+def guard_live(allow=('live',)):
+    if os.geteuid() != 0:
+        raise Fail('must run as root')
+    if boot_mode() not in allow:
+        raise Fail('This can only be done from a NeneOS live USB/DVD or from NeneOS Recovery.')
+
+
+def do_install(args):
+    guard_live()
+    src = live_source()
+    sizes = image_sizes(src)
+    layout = args.get('layout')
+    disk = args.get('disk')
+    recovery = not args.get('no_recovery')
+    swap = int(args.get('swap') or 0)
+    efi = is_efi()
+    mdisk = medium_disk()
+    esp_dev = rec_dev = swap_dev = None
+    created_esp = False
+    bios_disk = None
+    if layout == 'custom':
+        progress(1, 'Changing partitions')
+        disk, root_dev, esp_dev, created_esp, bios_disk, swap_dev = custom_layout(args, sizes, recovery, swap, efi, mdisk)
+        progress(5, 'Formatting')
+        if swap_dev:
+            swap = 0  # a swap partition instead of a swap file
+    if not disk:
+        raise Fail('Choose a disk.')
+    if mdisk == disk and layout != 'custom':
+        raise Fail('That’s the disk NeneOS is running from. Choose another disk.')
+    need_root = needed_root(sizes) + swap * MiB
+    rec_size = recovery_size(sizes) if recovery else 0
+    sector = int(open(f'/sys/block/{os.path.basename(disk)}/queue/logical_block_size').read())
+    if layout != 'custom':
+        for p in parts_of(disk).values():
+            if any(p.get('mountpoints') or []):
+                run(['umount', p['path']], check=False)
+        run(['swapoff', '-a'], check=False)
+        progress(1, 'Preparing the disk')
+    pttype = (out(['lsblk', '-dno', 'PTTYPE', disk]) or '').strip()
+    before = set(parts_of(disk))
+
+    if layout == 'custom':
+        pass
+    elif layout == 'erase':
+        size = int(out(['lsblk', '-bdno', 'SIZE', disk]))
+        if size < need_root + rec_size + 600 * MiB:
+            raise Fail(f'The disk is too small: NeneOS needs at least {(need_root + rec_size + 600 * MiB) / GiB:.1f} GB.')
+        run(['wipefs', '-a', disk], check=False)
+        run(['sgdisk', '--zap-all', disk], check=False)
+        cmd = ['sgdisk', '-o',
+               '-n', '1:0:+1M', '-t', '1:ef02', '-c', '1:BIOS boot',
+               '-n', '2:0:+512M', '-t', '2:ef00', '-c', '2:EFI system']
+        n = 3
+        if recovery:
+            cmd += ['-n', f'{n}:0:+{rec_size // MiB}M', '-t', f'{n}:8300', '-c', f'{n}:NENE-RECOVERY']
+            n += 1
+        cmd += ['-n', f'{n}:0:0', '-t', f'{n}:8300', '-c', f'{n}:NENE-ROOT', disk]
+        run(cmd)
+        run(['partprobe', disk], check=False)
+        settle()
+        esp_dev, created_esp = part_dev(disk, 2), True
+        rec_dev = part_dev(disk, 3) if recovery else None
+        root_dev = part_dev(disk, n)
+        bios_disk = disk
+        progress(4, 'Formatting')
+        run(['mkfs.vfat', '-F', '32', '-n', 'NENE-EFI', esp_dev])
+
+    elif layout == 'free':
+        if pttype != 'gpt':
+            if pttype == '':
+                raise Fail('This disk has no partition table. Choose “Erase disk” instead.')
+            raise Fail('Installing into free space needs a GPT disk; this one uses MBR. '
+                       'Replace a partition, or erase the disk.')
+        regs = free_regions(disk)
+        if not regs:
+            raise Fail('There’s no free space on this disk.')
+        s, e = max(regs, key=lambda r: r[1] - r[0])
+        parts = parts_of(disk)
+        have_esp = [p for p in parts.values() if (p.get('parttype') or '').lower() == ESP_TYPE]
+        have_bios = [p for p in parts.values() if (p.get('parttype') or '').lower() == BIOS_TYPE]
+        want = []
+        if efi and not have_esp:
+            want.append(('ef00', 512 * MiB, 'EFI system'))
+        if not efi and not have_bios:
+            want.append(('ef02', MiB, 'BIOS boot'))
+        if recovery:
+            want.append(('8300', rec_size, 'NENE-RECOVERY'))
+        fixed = sum(w[1] for w in want)
+        if e - s < fixed + need_root:
+            raise Fail(f'Not enough free space: NeneOS needs {(fixed + need_root) / GiB:.1f} GB, '
+                       f'the largest free area is {(e - s) / GiB:.1f} GB.')
+        align = MiB
+        cur = (s + align - 1) // align * align
+        cmd = ['sgdisk']
+        for code, sz, name in want:
+            cmd += ['-n', f'0:{cur // sector}:{(cur + sz) // sector - 1}', '-t', f'0:{code}', '-c', f'0:{name}']
+            cur += sz
+        cmd += ['-n', f'0:{cur // sector}:{e // sector - 1}', '-t', '0:8300', '-c', '0:NENE-ROOT', disk]
+        # sgdisk applies -t/-c to the partition just made with "0" as its number
+        run(cmd)
+        run(['partprobe', disk], check=False)
+        settle()
+        new = sorted((p for path, p in parts_of(disk).items() if path not in before), key=lambda p: int(p.get('start') or 0))
+        if len(new) != len(want) + 1:
+            raise Fail('The new partitions didn’t show up; try again after a restart.')
+        it = iter(new)
+        for code, _, _ in want:
+            p = next(it)
+            if code == 'ef00':
+                esp_dev, created_esp = p['path'], True
+            elif code == 'ef02':
+                bios_disk = disk
+            else:
+                rec_dev = p['path']
+        root_dev = next(it)['path']
+        if have_esp and efi:
+            esp_dev = have_esp[0]['path']
+        if have_bios and not efi:
+            bios_disk = disk
+        progress(4, 'Formatting')
+        if created_esp:
+            run(['mkfs.vfat', '-F', '32', '-n', 'NENE-EFI', esp_dev])
+
+    elif layout == 'partition':
+        root_dev = args.get('part')
+        if not root_dev or root_dev not in parts_of(disk):
+            raise Fail('Choose the partition to install NeneOS on.')
+        size = int(out(['lsblk', '-bdno', 'SIZE', root_dev]))
+        need = need_root + (sizes['image'] if recovery else 0)
+        if size < need:
+            raise Fail(f'That partition is too small: NeneOS needs {need / GiB:.1f} GB.')
+        if efi:
+            esps = [p for d in lsblk() for p in (d.get('children') or []) if (p.get('parttype') or '').lower() == ESP_TYPE]
+            esps.sort(key=lambda p: 0 if p['path'].startswith(disk) else 1)
+            if not esps:
+                raise Fail('This PC starts in UEFI mode but no EFI system partition exists. '
+                           'Use free space or erase the disk instead.')
+            esp_dev = esps[0]['path']
+        else:
+            if pttype == 'gpt' and not any((p.get('parttype') or '').lower() == BIOS_TYPE for p in parts_of(disk).values()):
+                raise Fail('This PC starts in BIOS mode and the disk is GPT without a “BIOS boot” partition. '
+                           'Use free space or erase the disk instead.')
+            bios_disk = disk
+        progress(4, 'Formatting')
+    else:
+        raise Fail('unknown layout')
+
+    run(['wipefs', '-a', root_dev], check=False)
+    run(['mkfs.ext4', '-F', '-q', '-L', 'NENE-ROOT', root_dev])
+    if rec_dev:
+        run(['wipefs', '-a', rec_dev], check=False)
+        run(['mkfs.ext4', '-F', '-q', '-L', 'NENE-RECOVERY', '-m', '0', rec_dev])
+    settle()
+
+    inst = {
+        'installed': time.strftime('%F %T'), 'disk': disk, 'layout': layout, 'efi': efi,
+        'root_uuid': uuid_of(root_dev), 'esp_uuid': uuid_of(esp_dev) if esp_dev else None,
+        'bios_disk': bios_disk, 'swap_mb': swap,
+        'swap_uuid': uuid_of(swap_dev) if swap_dev else None,
+        'recovery': None,
+    }
+    if recovery:
+        inst['recovery'] = {'uuid': uuid_of(rec_dev), 'path': '/nene'} if rec_dev else \
+            {'uuid': inst['root_uuid'], 'path': '/nene-recovery'}
+
+    umount_all(TARGET)
+    try:
+        mount(root_dev, TARGET)
+        rsync(src['rootfs'], TARGET, 6, 64, 'Copying NeneOS')
+        finish_system(TARGET, inst, src, 71)
+        if recovery:
+            progress(73, 'Saving the recovery image')
+            if rec_dev:
+                mount(rec_dev, REC_MNT)
+                dest = REC_MNT + '/nene'
+            else:
+                dest = TARGET + '/nene-recovery'
+            copy_image(src['dir'], dest, 73, 17)
+            th = theme_source()
+            if th:
+                shutil.copytree(th, dest + '/grub-theme', dirs_exist_ok=True)
+            if rec_dev:
+                umount_all(REC_MNT)
+        progress(91, 'Installing the boot loader')
+        if esp_dev:
+            mount(esp_dev, TARGET + '/boot/efi')
+        bind_system(TARGET)
+        write_grub_cfg(TARGET, inst)
+        install_grub(TARGET, inst, removable=created_esp)
+        progress(98, 'Finishing')
+        run(['sync'])
+    finally:
+        umount_all(REC_MNT)
+        umount_all(TARGET)
+    progress(100, 'Done')
+    say('DONE', root_dev)
+
+
+# ---------------------------------------------------------------- update / restore
+
+def target_install(root_dev):
+    medium_src = run(['findmnt', '-no', 'SOURCE', '/run/live/medium'], check=False).stdout.strip()
+    if medium_src and os.path.realpath(medium_src) == os.path.realpath(root_dev):
+        # recovery boots from the root partition itself (image in /nene-recovery)
+        run(['mount', '-o', 'remount,rw', '/run/live/medium'])
+        os.makedirs(TARGET, exist_ok=True)
+        run(['mount', '--bind', '/run/live/medium', TARGET])
+    else:
+        mount(root_dev, TARGET)
+    try:
+        inst = json.load(open(TARGET + '/etc/nene/install.json'))
+    except (OSError, ValueError):
+        raise Fail('That partition doesn’t hold an installed NeneOS.')
+    return inst
+
+
+def recovery_dir(inst, writable=True):
+    """Mount (if separate) and return the recovery image dir, or None."""
+    rec = inst.get('recovery')
+    if not rec:
+        return None
+    if rec['uuid'] == inst['root_uuid']:
+        return TARGET + rec['path']
+    dev = out(['blkid', '-U', rec['uuid']])
+    medium_src = run(['findmnt', '-no', 'SOURCE', '/run/live/medium'], check=False).stdout.strip()
+    if medium_src and os.path.realpath(medium_src) == os.path.realpath(dev):
+        # booted from it: reuse the live mount
+        run(['mount', '-o', 'remount,rw', '/run/live/medium'], check=False)
+        return '/run/live/medium' + rec['path']
+    mount(dev, REC_MNT, None if writable else 'ro')
+    return REC_MNT + rec['path']
+
+
+def refresh_grub(inst):
+    bind_system(TARGET)
+    if inst.get('esp_uuid'):
+        try:
+            esp = out(['blkid', '-U', inst['esp_uuid']])
+            mount(esp, TARGET + '/boot/efi')
+        except Fail:
+            pass
+    write_grub_cfg(TARGET, inst)
+
+
+def same_image(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def do_update(args, staged=False):
+    guard_live(('live', 'recovery', 'update'))
+    src = live_source()
+    root_dev = args['root']
+    umount_all(TARGET)
+    try:
+        progress(2, 'Checking the installation')
+        inst = target_install(root_dev)
+        rsync(src['rootfs'], TARGET, 5, 70, 'Updating NeneOS', delete=True, excludes=KEEP_UPDATE)
+        progress(76, 'Installing the kernel')
+        install_kernel(TARGET, src['dir'])
+        rel = read_release(TARGET)
+        inst.update({'version': rel.get('VERSION', ''), 'build': rel.get('BUILD', ''), 'updated': time.strftime('%F %T')})
+        save_install(TARGET, inst)
+        rd = recovery_dir(inst)
+        if rd:
+            progress(80, 'Updating the recovery image')
+            if staged and os.path.isdir(rd + '/update'):
+                # the staged image becomes the recovery image
+                for n in ('filesystem.squashfs', 'vmlinuz', 'initrd.img', 'nene-release'):
+                    if os.path.exists(f'{rd}/update/{n}'):
+                        os.replace(f'{rd}/update/{n}', f'{rd}/{n}')
+                shutil.rmtree(rd + '/update', ignore_errors=True)
+            elif not same_image(src['dir'] + '/filesystem.squashfs', rd + '/filesystem.squashfs'):
+                copy_image(src['dir'], rd, 80, 12)
+            th = theme_source()
+            if th and not os.path.isdir(rd + '/grub-theme'):
+                shutil.copytree(th, rd + '/grub-theme', dirs_exist_ok=True)
+        progress(94, 'Updating the boot menu')
+        refresh_grub(inst)
+        run(['sync'])
+    finally:
+        umount_all(REC_MNT)
+        umount_all(TARGET)
+    progress(100, 'Done')
+    say('DONE', root_dev)
+
+
+def do_restore(args):
+    guard_live(('recovery', 'live'))
+    src = live_source()
+    root_dev, mode = args['root'], args.get('mode', 'keep')
+    umount_all(TARGET)
+    try:
+        progress(2, 'Checking the installation')
+        inst = target_install(root_dev)
+        separate = inst.get('recovery') and inst['recovery']['uuid'] != inst['root_uuid']
+        if mode == 'erase' and (separate or not inst.get('recovery')):
+            # format the system partition (same UUID: boot loader and fstab stay valid)
+            umount_all(TARGET)
+            progress(4, 'Erasing the system partition')
+            run(['mkfs.ext4', '-F', '-q', '-L', 'NENE-ROOT', '-U', inst['root_uuid'], root_dev])
+            mount(root_dev, TARGET)
+            rsync(src['rootfs'], TARGET, 6, 70, 'Restoring NeneOS')
+            finish_system(TARGET, inst, src, 77)
+        else:
+            keep = KEEP_RESTORE if mode == 'keep' else KEEP_ERASE
+            rsync(src['rootfs'], TARGET, 5, 72, 'Restoring NeneOS', delete=True, excludes=keep)
+            progress(78, 'Installing the kernel')
+            install_kernel(TARGET, src['dir'])
+            if mode == 'erase':
+                write_fstab(TARGET, inst['root_uuid'], inst.get('esp_uuid'), inst.get('swap_mb', 0) > 0)
+                open(f'{TARGET}/etc/machine-id', 'w').close()
+            rel = read_release(TARGET)
+            inst.update({'version': rel.get('VERSION', ''), 'build': rel.get('BUILD', ''), 'restored': time.strftime('%F %T')})
+            save_install(TARGET, inst)
+        progress(90, 'Repairing the boot loader')
+        refresh_grub(inst)
+        try:
+            install_grub(TARGET, inst, removable=False)
+        except Fail as e:
+            log(f'grub-install during restore: {e}')
+        run(['sync'])
+    finally:
+        umount_all(REC_MNT)
+        umount_all(TARGET)
+    progress(100, 'Done')
+    say('DONE', root_dev)
+
+
+# ---------------------------------------------------------------- installed-system side
+
+def installed_recovery_dir():
+    try:
+        inst = json.load(open('/etc/nene/install.json'))
+    except (OSError, ValueError):
+        raise Fail('This NeneOS wasn’t installed with the NeneOS installer.')
+    rec = inst.get('recovery')
+    if not rec:
+        raise Fail('This installation has no recovery image.')
+    if rec['uuid'] == inst['root_uuid']:
+        return inst, rec['path']
+    dev = out(['blkid', '-U', rec['uuid']])
+    umount_all(REC_MNT)
+    mount(dev, REC_MNT)
+    return inst, REC_MNT + rec['path']
+
+
+def staged_info():
+    try:
+        inst = json.load(open('/etc/nene/install.json'))
+        return inst.get('staged')
+    except (OSError, ValueError):
+        return None
+
+
+def set_next(entry):
+    run(['grub-editenv', '/boot/grub/grubenv', 'set', f'next_entry={entry}'])
+
+
+ADMIN_AUTH = '/var/lib/nene/admin-auth.json'
+
+
+def require_admin(user, password):
+    """Changing the installed system from it (an update from an ISO file)
+    needs an administrator's password, checked against nene-admin's
+    root-only record: the kiosk itself could otherwise put any system
+    image in place and own root after the restart."""
+    import hashlib
+    import hmac
+    try:
+        d = json.load(open(ADMIN_AUTH))
+    except (OSError, ValueError):
+        d = {}
+    now = time.time()
+    fails = [t for t in d.setdefault('fails', {}).get(user or '', []) if now - t < 600]
+    if len(fails) >= 5:
+        raise Fail('Too many wrong passwords. Try again in a few minutes.')
+    e = d.get('users', {}).get(user or '')
+    ok = bool(e) and bool(password) and hmac.compare_digest(
+        hashlib.scrypt(password.encode(), salt=bytes.fromhex(e['salt']), n=2 ** 14, r=8, p=1).hex(), e['hash'])
+    if not ok:
+        time.sleep(1.5)
+        if e:
+            d['fails'][user] = fails + [now]
+            tmp = ADMIN_AUTH + '.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(d, f)
+            os.replace(tmp, ADMIN_AUTH)
+        log(f'refused: administrator check failed for {user!r}')
+        raise Fail('An administrator’s password is needed for this, and it was wrong.')
+    log(f'administrator {user} approved')
+
+
+def do_stage_update(iso, args=None):
+    if boot_mode() != 'installed':
+        raise Fail('Use “Update” in the installer from a live session instead.')
+    args = args or {}
+    require_admin(args.get('admin', ''), args.get('password', ''))
+    iso = os.path.realpath(iso)
+    if not os.path.isfile(iso):
+        raise Fail('The ISO file wasn’t found.')
+    mnt = '/mnt/nene-iso'
+    umount_all(mnt)
+    os.makedirs(mnt, exist_ok=True)
+    progress(2, 'Opening the ISO')
+    run(['mount', '-o', 'loop,ro', iso, mnt])
+    try:
+        live = mnt + '/live'
+        if not all(os.path.isfile(f'{live}/{n}') for n in ('filesystem.squashfs', 'vmlinuz', 'initrd.img')):
+            raise Fail('That file isn’t a NeneOS ISO.')
+        rel = run(['unsquashfs', '-cat', f'{live}/filesystem.squashfs', 'etc/nene-release'], check=False).stdout
+        info = dict(l.split('=', 1) for l in rel.splitlines() if '=' in l)
+        if 'NeneOS' not in run(['unsquashfs', '-cat', f'{live}/filesystem.squashfs', 'etc/os-release'], check=False).stdout:
+            raise Fail('That file isn’t a NeneOS ISO.')
+        inst, rd = installed_recovery_dir()
+        try:
+            dest = rd + '/update'
+            shutil.rmtree(dest, ignore_errors=True)
+            need = sum(os.path.getsize(f'{live}/{n}') for n in ('filesystem.squashfs', 'vmlinuz', 'initrd.img'))
+            st = os.statvfs(rd)
+            if st.f_bavail * st.f_frsize < need + 32 * MiB:
+                raise Fail(f'Not enough room next to the recovery image ({need / GiB:.1f} GB needed).')
+            copy_image(live, dest, 5, 90)
+            open(dest + '/nene-release', 'w').write(rel)
+        finally:
+            if rd.startswith(REC_MNT):
+                umount_all(REC_MNT)
+        inst['staged'] = {'version': info.get('VERSION', '?').strip('"'), 'build': info.get('BUILD', '').strip('"'),
+                          'iso': os.path.basename(iso)}
+        save_install('', inst)
+        progress(97, 'Setting up the next start')
+        write_grub_cfg('', inst)  # in case it predates the update entry
+        set_next('nene-update')
+    finally:
+        umount_all(mnt)
+    progress(100, 'Done')
+    say('DONE', 'restart to update')
+
+
+def do_apply_update():
+    """In the update boot: apply, then restart into the updated system."""
+    root_uuid = cmdarg('nene.root')
+    if not root_uuid:
+        raise Fail('no nene.root= on the command line')
+    root_dev = out(['blkid', '-U', root_uuid])
+    do_update({'root': root_dev}, staged=True)
+
+
+def do_reboot_recovery():
+    if boot_mode() != 'installed':
+        raise Fail('Not an installed system.')
+    try:
+        inst = json.load(open('/etc/nene/install.json'))
+    except (OSError, ValueError):
+        raise Fail('This NeneOS has no recovery image.')
+    if not inst.get('recovery'):
+        raise Fail('This installation has no recovery image.')
+    set_next('nene-recovery')
+    say('DONE', 'restart to open recovery')
+
+
+# ---------------------------------------------------------------- main
+
+def parse(argv):
+    args, i = {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith('--'):
+            k = a[2:].replace('-', '_')
+            if i + 1 < len(argv) and not argv[i + 1].startswith('--'):
+                args[k] = argv[i + 1]
+                i += 2
+                continue
+            args[k] = True
+        i += 1
+    return args
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(2)
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    if cmd == '--stdin':  # socket-activated: arguments come as one JSON line
+        try:
+            argv = json.loads(sys.stdin.readline() or '[]')
+            assert isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)
+        except (ValueError, AssertionError):
+            say('ERROR', 'bad request')
+            sys.exit(2)
+        cmd, rest = argv[0], argv[1:]
+    if os.geteuid() != 0:
+        say('ERROR', 'must run as root')
+        sys.exit(1)
+    shown = ['***' if i > 0 and rest[i - 1] == '--password' else a for i, a in enumerate(rest)]
+    log(f'==== {cmd} {" ".join(shown)} (mode {boot_mode()})')
+    try:
+        if cmd == 'probe':
+            probe()
+        elif cmd == 'install':
+            do_install(parse(rest))
+        elif cmd == 'update':
+            do_update(parse(rest))
+        elif cmd == 'restore':
+            do_restore(parse(rest))
+        elif cmd == 'restore-backup':
+            do_restore_backup(parse(rest))
+        elif cmd == 'stage-update':
+            do_stage_update(rest[0] if rest else '', parse(rest[1:]))
+        elif cmd == 'apply-update':
+            do_apply_update()
+        elif cmd == 'reboot-recovery':
+            do_reboot_recovery()
+        else:
+            raise Fail(f'unknown command {cmd}')
+    except Fail as e:
+        say('ERROR', str(e))
+        sys.exit(1)
+    except Exception as e:  # keep the UI informed
+        import traceback
+        log(traceback.format_exc())
+        say('ERROR', f'{type(e).__name__}: {e}')
+        sys.exit(1)
+
+
+main()

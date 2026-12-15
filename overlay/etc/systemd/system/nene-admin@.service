@@ -1,0 +1,8 @@
+[Unit]
+Description=NeneOS administrator helper (one request)
+
+[Service]
+ExecStart=/opt/nene/nene-admin
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal

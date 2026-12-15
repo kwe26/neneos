@@ -1,0 +1,40 @@
+#!/bin/sh
+# atl-install <file.apk>
+# Install an Android app for Android Translation Layer: copies the APK to
+# ~/.local/share/android_translation_layer/_installed_apks_/<package>.apk
+# (with its label and icon) and adds a launcher entry atl.<package>.desktop.
+# Prints the package name.
+set -eu
+apk=$(realpath "$1")
+base=${ANDROID_APP_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/android_translation_layer}
+mkdir -p "$base"
+out=$(android-translation-layer --install-internal "$apk" 2>/dev/null) || true
+pkg=$(printf '%s\n' "$out" | sed -n 's/^NENE_PACKAGE=//p' | tail -n1)
+label=$(printf '%s\n' "$out" | sed -n 's/^NENE_LABEL=//p' | tail -n1)
+[ -n "$pkg" ] && [ -f "$base/_installed_apks_/$pkg.apk" ] || { echo "not an Android app this system can run: $1" >&2; exit 1; }
+case "$pkg" in *[!a-zA-Z0-9._]*) echo "bad package name" >&2; exit 1 ;; esac
+# --install-internal opened the source APK once: drop that run's data dir
+src_name=$(basename "$apk")
+[ "$src_name" = "$pkg.apk" ] || rm -rf "$base/${src_name}_"
+icon=
+for ext in png svg; do [ -f "$base/_installed_apks_/$pkg.$ext" ] && icon="$base/_installed_apks_/$pkg.$ext"; done
+apps=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+mkdir -p "$apps"
+{
+    echo "[Desktop Entry]"
+    echo "Type=Application"
+    echo "Name=${label:-$pkg}"
+    echo "Comment=Android app"
+    echo "Exec=/opt/nene/atl-run $pkg"
+    [ -n "$icon" ] && echo "Icon=$icon"
+    echo "StartupWMClass=atl.$pkg"
+    echo "Categories=Android;"
+    echo "X-Nene-Android=$pkg"
+} > "$apps/atl.$pkg.desktop.tmp"
+mv "$apps/atl.$pkg.desktop.tmp" "$apps/atl.$pkg.desktop"
+# D-Bus can start it in the background (another app starting one of its
+# services, or a Cloud Messaging push for it)
+svc=${XDG_DATA_HOME:-$HOME/.local/share}/dbus-1/services
+mkdir -p "$svc"
+printf '[D-BUS Service]\nName=%s\nExec=/opt/nene/atl-run --background %s\n' "$pkg" "$pkg" > "$svc/$pkg.service"
+echo "$pkg"
